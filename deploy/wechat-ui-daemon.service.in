@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: MIT
+[Unit]
+Description=WeChat UI daemon and managed headless client
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+User=@RUN_USER@
+Group=@RUN_GROUP@
+WorkingDirectory=~
+Environment=RUST_LOG=info
+ExecStart=/usr/local/bin/wechat-ui-daemon run
+RuntimeDirectory=wechat-ui-daemon
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+UMask=0077
+KillMode=mixed
+TimeoutStopSec=25
+Restart=no
+
+[Install]
+WantedBy=multi-user.target

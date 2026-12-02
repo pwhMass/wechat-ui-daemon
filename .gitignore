@@ -1,0 +1,9 @@
+/target/
+/doc/
+/.idea/
+.DS_Store
+.env
+.env.*
+!.env.example
+/runtime/
+/captures/
