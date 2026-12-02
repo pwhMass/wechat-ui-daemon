@@ -2,15 +2,19 @@
 
 use axum::{
     Json, Router,
-    extract::{Query, State, rejection::QueryRejection},
-    http::StatusCode,
+    extract::{
+        Query, State,
+        rejection::{JsonRejection, QueryRejection},
+    },
+    http::{StatusCode, header},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
 };
 use serde::{Deserialize, Serialize};
 
 use crate::{
     error::ReadError,
+    login::{LoginRequest, LoginResult, LoginStatus},
     model::{CurrentMessages, UiSnapshot},
     ui::UiService,
     wechat,
@@ -21,6 +25,9 @@ pub fn router(ui: UiService) -> Router {
         .route("/health", get(health))
         .route("/v1/wechat/ui-tree", get(ui_tree))
         .route("/v1/messages/current", get(current_messages))
+        .route("/v1/wechat/login/status", get(login_status))
+        .route("/v1/wechat/login/qr", get(login_qr))
+        .route("/v1/wechat/login/start", post(start_login))
         .with_state(ui)
 }
 
@@ -42,6 +49,42 @@ async fn health() -> Json<Health> {
 
 async fn ui_tree(State(ui): State<UiService>) -> Result<Json<UiSnapshot>, ReadError> {
     ui.snapshot().await.map(Json)
+}
+
+async fn login_status(State(ui): State<UiService>) -> Result<impl IntoResponse, ReadError> {
+    let status: LoginStatus = ui.login_status().await?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(status)))
+}
+
+async fn login_qr(State(ui): State<UiService>) -> Result<Response, ReadError> {
+    let image = ui.login_qr().await?;
+    let mut response = image.png.into_response();
+    response
+        .headers_mut()
+        .insert(header::CONTENT_TYPE, "image/png".parse().unwrap());
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+    response
+        .headers_mut()
+        .insert(header::PRAGMA, "no-cache".parse().unwrap());
+    response
+        .headers_mut()
+        .insert(header::X_CONTENT_TYPE_OPTIONS, "nosniff".parse().unwrap());
+    response.headers_mut().insert(
+        "x-captured-at-unix-ms",
+        image.captured_at_unix_ms.to_string().parse().unwrap(),
+    );
+    Ok(response)
+}
+
+async fn start_login(
+    State(ui): State<UiService>,
+    request: Result<Json<LoginRequest>, JsonRejection>,
+) -> Result<impl IntoResponse, ReadError> {
+    let Json(request) = request.map_err(|_| ReadError::InvalidLoginRequest)?;
+    let result: LoginResult = ui.start_login(request.method).await?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(result)))
 }
 
 #[derive(Default, Deserialize)]
@@ -71,13 +114,18 @@ impl IntoResponse for ReadError {
             Self::AmbiguousProcesses
             | Self::WechatNotAccessible
             | Self::NoCurrentConversation
-            | Self::AmbiguousConversation => StatusCode::CONFLICT,
+            | Self::AmbiguousConversation
+            | Self::LoginUnknown
+            | Self::QrUnavailable
+            | Self::WindowChanged
+            | Self::ActionOutcomeUnknown => StatusCode::CONFLICT,
             Self::CaptureTimedOut => StatusCode::GATEWAY_TIMEOUT,
-            Self::InvalidLimit => StatusCode::BAD_REQUEST,
+            Self::InvalidLimit | Self::InvalidLoginRequest => StatusCode::BAD_REQUEST,
             Self::Busy => StatusCode::TOO_MANY_REQUESTS,
             Self::SessionUnavailable
             | Self::AccessibilityUnavailable
             | Self::IncompleteSnapshot
+            | Self::X11Unavailable
             | Self::WorkerUnavailable => StatusCode::SERVICE_UNAVAILABLE,
         };
         #[derive(Serialize)]
@@ -91,6 +139,7 @@ impl IntoResponse for ReadError {
         }
         (
             status,
+            [(header::CACHE_CONTROL, "no-store")],
             Json(ErrorBody {
                 error: ErrorDetail {
                     code: self.code(),

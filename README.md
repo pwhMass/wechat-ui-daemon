@@ -20,7 +20,7 @@ HTTP 调用方
 
 第一版采用全机单服务、单微信实例的部署约定：固定一个 Linux 运行用户，由 systemd 管理一套 daemon 和其托管的微信，使用全机共享锁拒绝重复启动。不同 Linux 用户通过同一个 HTTP 服务调用。暂不提供多 profile 管理或同账号多实例登录支持。
 
-这一约束覆盖本项目管理的实例，不能阻止其他用户手动运行官方微信或在其他机器登录同账号。现已实现托管启动、固定用户校验和全机共享锁；业务操作目前仅支持读取。
+这一约束覆盖本项目管理的实例，不能阻止其他用户手动运行官方微信或在其他机器登录同账号。现已实现托管启动、固定用户校验和全机共享锁；当前支持登录管理和界面读取。
 
 ## 当前状态
 
@@ -31,20 +31,21 @@ HTTP 调用方
 - 已加入 Linux AT-SPI 只读后端，提供控件树和当前会话可见列表项读取。
 - 已加入固定用户部署、全机锁、Xvfb / D-Bus / Openbox / 微信子进程管理及退出清理。
 - 已有同用户微信时检查并连接，不另起第二个，也不在停止服务时关闭该外部实例。
-- 打开指定会话、输入与发送尚未实现。
+- 已加入登录状态查询、二维码 PNG 获取、已有账号登录及二维码页面切换。
+- 打开指定会话、聊天输入与消息发送尚未实现。
 
 ## Linux 安装与运行
 
 需要已安装官方微信 Linux 客户端。Ubuntu 的无桌面运行依赖：
 
 ```bash
-sudo apt install xvfb xauth dbus-x11 at-spi2-core openbox libpulse0 fonts-noto-cjk
+sudo apt install xvfb xauth dbus-x11 at-spi2-core openbox libpulse0 fonts-noto-cjk locales
 cargo build --release
 sudo scripts/install.sh --binary target/release/wechat-ui-daemon
 sudo systemctl start wechat-ui-daemon
 ```
 
-安装脚本默认创建固定用户 `wechat-ui`，其 HOME 为 `/var/lib/wechat-ui-daemon`，用于保存微信配置及登录数据。也可以在首次安装时通过 `--user <现有用户>` 使用该用户已有的数据；客户端路径可通过 `--wechat /absolute/path` 指定。配置已存在时保留原内容，并要求安装使用相同的运行用户。
+安装脚本默认创建固定用户 `wechat-ui`，其 HOME 为 `/var/lib/wechat-ui-daemon`，用于保存微信配置及登录数据。也可以在首次安装时通过 `--user <现有用户>` 使用该用户已有的数据；客户端路径可通过 `--wechat /absolute/path` 指定。配置已存在时保留原内容，并要求安装使用相同的运行用户；旧配置缺少 locale 时补入中文默认值。
 
 脚本安装程序、root 管理的配置、systemd 单元及 tmpfiles 规则，不自动启动或启用服务。更新前先停止本服务；停止外部连接模式的 daemon 不会关闭原微信。需要开机自启时另行执行 `sudo systemctl enable wechat-ui-daemon`。
 
@@ -66,7 +67,7 @@ sudo journalctl -u wechat-ui-daemon -n 50
 
 服务启动时先取得 `/run/lock/wechat-ui-daemon.lock`，再绑定端口和准备微信。锁文件由 root 创建，进程退出时释放文件锁，不删除锁文件。更换 HOME、HTTP 端口或调用用户不能获得另一套本项目服务；非配置用户直接启动会被拒绝。
 
-没有现有实例时，Rust 直接启动 Xvfb、独立 D-Bus 会话、Openbox 和微信，自动设置显示、Xauthority、会话地址及 Qt 无障碍变量。UI 后端绑定微信 PID 和进程启动时间，避免重启后误选其他实例。已有实例连接失败时提示原因，不自动重启它。
+没有现有实例时，Rust 直接启动 带 `-noreset` 的 Xvfb、独立 D-Bus 会话、Openbox 和微信，自动设置显示、Xauthority、会话地址及 Qt 无障碍变量。UI 后端绑定微信 PID 和进程启动时间，避免重启后误选其他实例。已有实例连接失败时提示原因，不自动重启它。
 
 Ctrl+C 或 SIGTERM 会先停止 HTTP，再清理自己启动的进程组；systemd 同时通过 cgroup 回收服务子进程。微信或运行组件退出、目标身份变化、同用户出现多个微信时，服务退出并报告原因，不自动重启或重新登录。直接前台进程被 SIGKILL 时不能保证完整清理所有后代，正式部署使用 systemd。私有子进程日志保存在 `/run/wechat-ui-daemon/session-*/`，systemd 停止后保留以便诊断；Xauthority 在正常清理时移除。
 
@@ -99,7 +100,7 @@ curl 'http://127.0.0.1:18700/v1/messages/current?limit=20'
 
 `limit` 范围为 1–100，默认 20，取当前可见列表的最后 N 项并保持 UI 顺序。没有翻页、滚动、OCR 或数据库读取。
 
-当前消息读取根据已实测的英文 `Messages` 列表、会话编辑框和同名标题定位。其他语言和客户端版本需验证。响应示意：
+当前消息读取根据中文“消息”或英文 `Messages` 列表、会话编辑框和同名标题定位。中文为主，英文补充回归；其他语言和客户端版本需验证。响应示意：
 
 ```json
 {
@@ -117,7 +118,58 @@ curl 'http://127.0.0.1:18700/v1/messages/current?limit=20'
 
 采集上限为 1,500 个节点、32 层深度、15 秒总预算；单次 D-Bus 方法调用约 1 秒超时。名称和 Text 正文分别最多保留 4,096 个字符，并标记截断。控件 ID 只在本次快照内有效，矩形是 AT-SPI 坐标，不是可直接跨环境使用的鼠标坐标。
 
-同一进程只执行一个 UI 采集任务，等待队列容量为 8；队列满时返回 `ui_busy`。当前只读取界面，不执行写入、聚焦、点击或发送。健康检查独立于该队列。
+同一进程只执行一个完整 UI 命令，控件采集、二维码读取和登录操作共用容量为 8 的有界队列；队列满时返回 `ui_busy`。健康检查独立于该队列。当前允许登录页面的聚焦和按钮点击，不执行聊天输入或消息发送。
+
+## 登录管理
+
+所有示例在服务器本机执行：
+
+```bash
+# 查询账号界面的登录状态
+curl http://127.0.0.1:18700/v1/wechat/login/status
+
+# 使用已有账号的“登录 / 进入微信”按钮发起登录；首次使用时可能直接处于二维码页
+curl -X POST http://127.0.0.1:18700/v1/wechat/login/start \
+  -H 'Content-Type: application/json' -d '{"method":"auto"}'
+
+# 已退出登录的账号页可点击“切换账号”，进入二维码页
+curl -X POST http://127.0.0.1:18700/v1/wechat/login/start \
+  -H 'Content-Type: application/json' -d '{"method":"qr"}'
+
+# 获取当前二维码；手机扫码及确认由用户完成
+curl --fail http://127.0.0.1:18700/v1/wechat/login/qr -o login-qr.png
+```
+
+| 接口 | 作用 |
+| --- | --- |
+| `GET /v1/wechat/login/status` | 从当前可见控件判断登录状态，不返回账号标识 |
+| `GET /v1/wechat/login/qr` | 返回当前登录二维码的 `image/png`；不是桌面或聊天截图 |
+| `POST /v1/wechat/login/start` | JSON method 为 `auto` 或 `qr`，默认 `auto`；未知字段和无效参数返回 400 |
+
+状态响应示例：
+
+```json
+{"state":"waiting_for_confirmation","source":"ui","captured_at_unix_ms":0,"can_start":false,"qr_available":false}
+```
+
+| state | 含义 |
+| --- | --- |
+| `login_required` | 已有账号的登录页，需要点击登录 |
+| `waiting_for_scan` | 扫码页及唯一二维码控件可见 |
+| `waiting_for_confirmation` | 客户端提示在手机确认 |
+| `logged_in` | 已出现会话列表和搜索输入框等主界面控件 |
+| `qr_expired` | UI 明确显示已识别的二维码过期提示 |
+| `unknown` | 页面无法唯一识别、快照不完整或同时出现冲突标记 |
+
+状态来自客户端 UI，不代表网络在线、服务器认证状态或消息送达。中文作为主验收语言，英文保留补充回归；客户端版本为 Linux 微信 4.1.13.29。其他版本和语言需验证。未识别的页面返回 `unknown`，不会猜测并点击。
+
+登录返回 `action` 和更新后的 `status`。等待扫码、等待手机确认及已登录时，重复请求返回 `action: "none"`，不再次点击或切换账号。`qr` 仅在明确的未登录页面切到二维码，已登录时不会执行退出登录。过期状态仅在能识别刷新按钮时尝试刷新；本轮未现场覆盖所有过期提示形式。
+
+二维码每次从绑定微信窗口的对应控件区域读取，按实际窗口尺寸换算 AT-SPI 坐标，返回前再次检查页面和控件。窗口歧义、遮挡、超出屏幕或页面变化时拒绝返回图像。登录和二维码响应带 `Cache-Control: no-store`，PNG 还附带 `X-Captured-At-Unix-Ms`；服务不保存二维码。二维码可能随时变化或失效，手机应扫描本次获取的图像。
+
+`auto` 和 `qr` 都会先识别页面，聚焦后重新采集并核对目标，再通过 XTEST 提交成对的鼠标按下与释放。操作开始后即使 HTTP 调用方断开，worker 仍等待操作结束再处理下一条命令；不会把后台点击遗留给后续请求。单次 AT-SPI 采集预算为 15 秒，X11 握手及请求读写有 8 秒截止时间，完整登录命令包含多步检查，可能比一次读取更久。
+
+若点击可能已生效但不能确认结果，返回 HTTP 409 / `login_action_outcome_unknown`，不自动重试。调用方应先查询状态。当前没有持久化动作幂等记录；应避免在结果不明时盲目重复提交。没有可用二维码时返回 409 / `login_qr_unavailable`，已登录时也不会截取聊天区域来代替二维码。
 
 ### 部署配置
 
@@ -127,9 +179,10 @@ curl 'http://127.0.0.1:18700/v1/messages/current?limit=20'
 run_user=wechat-ui
 wechat_path=/opt/wechat/wechat
 listen=127.0.0.1:18700
+locale=zh_CN.UTF-8
 ```
 
-只接受这三个键，重复键、未知键、相对客户端路径或无效监听地址会被拒绝。锁路径及全机实例范围不接受环境变量覆盖。`WECHAT_UI_LISTEN` 可为诊断覆盖监听地址，`RUST_LOG` 调整 daemon 日志级别；两者不会绕过固定用户与共享锁。
+只接受这四个键，重复键、未知键、相对客户端路径或无效监听地址会被拒绝。`locale` 默认为 `zh_CN.UTF-8`，安装时自动生成所需语言环境；英文补充测试可设为 `en_US.UTF-8`，也支持 `C.UTF-8`。该选项只设置本服务托管子进程的 LANG、LC_ALL、LANGUAGE，不更改整机默认语言；连接已有微信时沿用该实例的当前语言。锁路径及全机实例范围不接受环境变量覆盖。`WECHAT_UI_LISTEN` 可为诊断覆盖监听地址，`RUST_LOG` 调整 daemon 日志级别；两者不会绕过固定用户与共享锁。
 
 微信 PID 和会话地址由运行管理器内部设置，旧的 `WECHAT_UI_PID` / `WECHAT_UI_SESSION_BUS_ADDRESS` 不再作为可执行程序的启动配置。微信退出时服务会退出，不自动切换到其他进程。项目不在 daemon 日志中记录控件名称、消息正文或 D-Bus 地址。
 
@@ -144,7 +197,7 @@ cargo test
 cargo build
 ```
 
-主要模块为 `runtime`（配置、全机锁和 Linux 运行管理）、`http`（路由）、`ui`（有界串行读取及 Linux AT-SPI）、`model`（快照类型）、`wechat`（当前会话解析）和 `error`（明确的错误结果）。作为应用程序，仓库保留 `Cargo.lock` 以固定依赖解析结果。Linux 专属代码需要在 Linux 上额外编译、测试和运行验证。
+主要模块为 `runtime`（配置、全机锁和 Linux 运行管理）、`http`（路由）、`ui`（有界串行操作、Linux AT-SPI、X11 及 PNG）、`model`（快照类型）、`login`（登录页面识别与操作计划）、`wechat`（当前会话解析）和 `error`（明确的错误结果）。作为应用程序，仓库保留 `Cargo.lock` 以固定依赖解析结果。Linux 专属代码需要在 Linux 上额外编译、测试和运行验证。
 
 ## 研究资料
 

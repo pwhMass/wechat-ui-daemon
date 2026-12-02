@@ -1,0 +1,675 @@
+// SPDX-License-Identifier: MIT
+
+use super::UiConfig;
+use crate::{error::ReadError, login::Target, model::Rect};
+use nix::{
+    errno::Errno,
+    poll::{PollFd, PollFlags, poll},
+};
+use std::{
+    fs,
+    io::{self, IoSlice},
+    os::{fd::AsFd, unix::net::UnixStream},
+    time::{Duration, Instant},
+};
+use x11rb::{
+    connection::Connection,
+    protocol::{xproto::*, xtest::ConnectionExt as _},
+    rust_connection::{DefaultStream, PollMode, RustConnection, Stream},
+    utils::RawFdContainer,
+};
+
+type XConnection = RustConnection<DeadlineStream>;
+
+struct DeadlineStream {
+    inner: DefaultStream,
+    deadline: Instant,
+}
+impl DeadlineStream {
+    fn remaining(&self) -> io::Result<Duration> {
+        self.deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "X11 operation timed out"))
+    }
+}
+impl Stream for DeadlineStream {
+    fn poll(&self, mode: PollMode) -> io::Result<()> {
+        let mut flags = PollFlags::empty();
+        if mode.readable() {
+            flags |= PollFlags::POLLIN;
+        }
+        if mode.writable() {
+            flags |= PollFlags::POLLOUT;
+        }
+        loop {
+            let millis = self.remaining()?.as_millis().clamp(1, 8000) as u16;
+            let mut descriptors = [PollFd::new(self.inner.as_fd(), flags)];
+            match poll(&mut descriptors, millis) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "X11 operation timed out",
+                    ));
+                }
+                Ok(_) => return Ok(()),
+                Err(Errno::EINTR) => continue,
+                Err(error) => return Err(io::Error::from_raw_os_error(error as i32)),
+            }
+        }
+    }
+    fn read(&self, bytes: &mut [u8], fds: &mut Vec<RawFdContainer>) -> io::Result<usize> {
+        self.remaining()?;
+        self.inner.read(bytes, fds)
+    }
+    fn write(&self, bytes: &[u8], fds: &mut Vec<RawFdContainer>) -> io::Result<usize> {
+        self.remaining()?;
+        self.inner.write(bytes, fds)
+    }
+    fn write_vectored(
+        &self,
+        bytes: &[IoSlice<'_>],
+        fds: &mut Vec<RawFdContainer>,
+    ) -> io::Result<usize> {
+        self.remaining()?;
+        self.inner.write_vectored(bytes, fds)
+    }
+}
+
+fn unavailable<T>(_: T) -> ReadError {
+    ReadError::X11Unavailable
+}
+fn changed<T>(_: T) -> ReadError {
+    ReadError::WindowChanged
+}
+
+fn auth_cookie(bytes: &[u8], display: &str, hostname: &[u8]) -> Option<Vec<u8>> {
+    fn field<'a>(bytes: &mut &'a [u8]) -> Option<&'a [u8]> {
+        let count = u16::from_be_bytes(bytes.get(..2)?.try_into().ok()?) as usize;
+        *bytes = bytes.get(2..)?;
+        let value = bytes.get(..count)?;
+        *bytes = bytes.get(count..)?;
+        Some(value)
+    }
+    let mut remaining = bytes;
+    let mut cookie = None;
+    while !remaining.is_empty() {
+        let family = u16::from_be_bytes(remaining.get(..2)?.try_into().ok()?);
+        remaining = remaining.get(2..)?;
+        let address = field(&mut remaining)?;
+        let number = field(&mut remaining)?;
+        let name = field(&mut remaining)?;
+        let data = field(&mut remaining)?;
+        if (family == 65535 || (family == 256 && address == hostname))
+            && (number.is_empty() || number == display.as_bytes())
+            && name == b"MIT-MAGIC-COOKIE-1"
+            && data.len() == 16
+        {
+            if cookie.as_deref().is_some_and(|old| old != data) {
+                return None;
+            }
+            cookie = Some(data.to_vec());
+        }
+    }
+    cookie
+}
+
+struct Desktop {
+    connection: XConnection,
+    screen: usize,
+    root: Window,
+    window: Window,
+    physical: Rect,
+    top: Window,
+}
+impl Desktop {
+    fn connect(config: &UiConfig, target: &Target) -> Result<Self, ReadError> {
+        let pid = super::accessibility::find_process(config)?;
+        let environment = fs::read(format!("/proc/{pid}/environ")).map_err(unavailable)?;
+        let value = |key: &[u8]| {
+            environment
+                .split(|b| *b == 0)
+                .find_map(|item| item.strip_prefix(key))
+        };
+        let display = std::str::from_utf8(value(b"DISPLAY=").ok_or(ReadError::X11Unavailable)?)
+            .map_err(unavailable)?;
+        let display = display.strip_prefix(':').ok_or(ReadError::X11Unavailable)?;
+        let (number, screen) = display.split_once('.').unwrap_or((display, "0"));
+        let number: u16 = number.parse().map_err(unavailable)?;
+        let screen: usize = screen.parse().map_err(unavailable)?;
+        let authority = value(b"XAUTHORITY=").ok_or(ReadError::X11Unavailable)?;
+        use std::os::unix::ffi::OsStrExt;
+        let authority = fs::read(std::ffi::OsStr::from_bytes(authority)).map_err(unavailable)?;
+        if authority.len() > 65_536 {
+            return Err(ReadError::X11Unavailable);
+        }
+        let hostname = fs::read_to_string("/proc/sys/kernel/hostname").map_err(unavailable)?;
+        let cookie = auth_cookie(&authority, &number.to_string(), hostname.trim().as_bytes())
+            .ok_or(ReadError::X11Unavailable)?;
+        let stream =
+            UnixStream::connect(format!("/tmp/.X11-unix/X{number}")).map_err(unavailable)?;
+        let (inner, _) = DefaultStream::from_unix_stream(stream).map_err(unavailable)?;
+        let stream = DeadlineStream {
+            inner,
+            deadline: Instant::now() + Duration::from_secs(8),
+        };
+        let connection = RustConnection::connect_to_stream_with_auth_info(
+            stream,
+            screen,
+            b"MIT-MAGIC-COOKIE-1".to_vec(),
+            cookie,
+        )
+        .map_err(unavailable)?;
+        let root = connection
+            .setup()
+            .roots
+            .get(screen)
+            .ok_or(ReadError::X11Unavailable)?
+            .root;
+        let mut desktop = Self {
+            connection,
+            screen,
+            root,
+            window: 0,
+            physical: Rect {
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0,
+            },
+            top: 0,
+        };
+        let windows = desktop.property32(root, "_NET_CLIENT_LIST")?;
+        let mut matched = Vec::new();
+        for window in windows.into_iter().take(128) {
+            if desktop.property32(window, "_NET_WM_PID").ok().as_deref() != Some(&[pid]) {
+                continue;
+            }
+            let name = desktop
+                .property(window, "_NET_WM_NAME")
+                .or_else(|_| desktop.property(window, "WM_NAME"))?;
+            if name != target.frame_name.as_bytes() {
+                continue;
+            }
+            let attributes = desktop
+                .connection
+                .get_window_attributes(window)
+                .map_err(changed)?
+                .reply()
+                .map_err(changed)?;
+            if attributes.map_state != MapState::VIEWABLE {
+                continue;
+            }
+            let geometry = desktop.geometry(window)?;
+            if map_bounds(target.frame, target.bounds, geometry).is_err() {
+                continue;
+            }
+            matched.push((window, geometry));
+        }
+        let [(window, physical)] = matched.as_slice() else {
+            return Err(ReadError::WindowChanged);
+        };
+        desktop.window = *window;
+        desktop.physical = *physical;
+        let mut top = desktop.window;
+        for _ in 0..16 {
+            let tree = desktop
+                .connection
+                .query_tree(top)
+                .map_err(changed)?
+                .reply()
+                .map_err(changed)?;
+            if tree.parent == root {
+                desktop.top = top;
+                break;
+            }
+            if tree.parent == 0 {
+                break;
+            }
+            top = tree.parent;
+        }
+        if desktop.top == 0 {
+            return Err(ReadError::WindowChanged);
+        }
+        Ok(desktop)
+    }
+    fn atom(&self, name: &str) -> Result<Atom, ReadError> {
+        Ok(self
+            .connection
+            .intern_atom(false, name.as_bytes())
+            .map_err(unavailable)?
+            .reply()
+            .map_err(unavailable)?
+            .atom)
+    }
+    fn property(&self, window: Window, name: &str) -> Result<Vec<u8>, ReadError> {
+        Ok(self
+            .connection
+            .get_property(false, window, self.atom(name)?, AtomEnum::ANY, 0, 4096)
+            .map_err(changed)?
+            .reply()
+            .map_err(changed)?
+            .value)
+    }
+    fn property32(&self, window: Window, name: &str) -> Result<Vec<u32>, ReadError> {
+        let reply = self
+            .connection
+            .get_property(false, window, self.atom(name)?, AtomEnum::ANY, 0, 4096)
+            .map_err(changed)?
+            .reply()
+            .map_err(changed)?;
+        Ok(reply.value32().ok_or(ReadError::WindowChanged)?.collect())
+    }
+    fn geometry(&self, window: Window) -> Result<Rect, ReadError> {
+        let size = self
+            .connection
+            .get_geometry(window)
+            .map_err(changed)?
+            .reply()
+            .map_err(changed)?;
+        let origin = self
+            .connection
+            .translate_coordinates(window, self.root, 0, 0)
+            .map_err(changed)?
+            .reply()
+            .map_err(changed)?;
+        Ok(Rect {
+            x: origin.dst_x.into(),
+            y: origin.dst_y.into(),
+            width: size.width.into(),
+            height: size.height.into(),
+        })
+    }
+    fn unobscured(&self, area: Rect) -> Result<(), ReadError> {
+        let screen = &self.connection.setup().roots[self.screen];
+        if !contains(
+            Rect {
+                x: 0,
+                y: 0,
+                width: screen.width_in_pixels.into(),
+                height: screen.height_in_pixels.into(),
+            },
+            area,
+        ) {
+            return Err(ReadError::WindowChanged);
+        }
+        let tree = self
+            .connection
+            .query_tree(self.root)
+            .map_err(changed)?
+            .reply()
+            .map_err(changed)?;
+        let index = tree
+            .children
+            .iter()
+            .position(|w| *w == self.top)
+            .ok_or(ReadError::WindowChanged)?;
+        for window in &tree.children[index + 1..] {
+            let attributes = self
+                .connection
+                .get_window_attributes(*window)
+                .map_err(changed)?
+                .reply()
+                .map_err(changed)?;
+            if attributes.map_state == MapState::VIEWABLE
+                && attributes.class == WindowClass::INPUT_OUTPUT
+                && self.geometry(*window)?.intersects(area)
+            {
+                return Err(ReadError::WindowChanged);
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn focus(config: &UiConfig, target: &Target) -> Result<(), ReadError> {
+    let desktop = Desktop::connect(config, target)?;
+    let event = ClientMessageEvent::new(
+        32,
+        desktop.window,
+        desktop.atom("_NET_ACTIVE_WINDOW")?,
+        [2, 0, 0, 0, 0],
+    );
+    desktop
+        .connection
+        .send_event(
+            false,
+            desktop.root,
+            EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+            event,
+        )
+        .map_err(changed)?
+        .check()
+        .map_err(changed)?;
+    desktop.connection.flush().map_err(changed)?;
+    for _ in 0..20 {
+        if desktop
+            .property32(desktop.root, "_NET_ACTIVE_WINDOW")?
+            .first()
+            == Some(&desktop.window)
+        {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Err(ReadError::WindowChanged)
+}
+
+pub(super) fn click(config: &UiConfig, target: &Target) -> Result<(), ReadError> {
+    let desktop = Desktop::connect(config, target)?;
+    let area = map_bounds(target.frame, target.bounds, desktop.physical)?;
+    desktop.unobscured(area)?;
+    if desktop
+        .property32(desktop.root, "_NET_ACTIVE_WINDOW")?
+        .first()
+        != Some(&desktop.window)
+    {
+        return Err(ReadError::WindowChanged);
+    }
+    let pointer = desktop
+        .connection
+        .query_pointer(desktop.root)
+        .map_err(changed)?
+        .reply()
+        .map_err(changed)?;
+    if u16::from(pointer.mask) != 0 {
+        return Err(ReadError::WindowChanged);
+    }
+    let x = i16::try_from(area.x + area.width / 2).map_err(changed)?;
+    let y = i16::try_from(area.y + area.height / 2).map_err(changed)?;
+    desktop
+        .connection
+        .xtest_get_version(2, 2)
+        .map_err(unavailable)?
+        .reply()
+        .map_err(unavailable)?;
+    desktop
+        .connection
+        .xtest_fake_input(MOTION_NOTIFY_EVENT, 0, 0, desktop.root, x, y, 0)
+        .map_err(changed)?
+        .check()
+        .map_err(changed)?;
+    // Queue both edges before waiting for a reply, so a stalled reply cannot
+    // leave a press waiting for the client to submit its matching release.
+    let press =
+        desktop
+            .connection
+            .xtest_fake_input(BUTTON_PRESS_EVENT, 1, 0, desktop.root, 0, 0, 0);
+    let release =
+        desktop
+            .connection
+            .xtest_fake_input(BUTTON_RELEASE_EVENT, 1, 0, desktop.root, 0, 0, 0);
+    let flushed = desktop.connection.flush();
+    let outcome = press
+        .map_err(|_| ReadError::ActionOutcomeUnknown)
+        .and_then(|cookie| cookie.check().map_err(|_| ReadError::ActionOutcomeUnknown));
+    let release = release
+        .map_err(|_| ReadError::ActionOutcomeUnknown)
+        .and_then(|cookie| cookie.check().map_err(|_| ReadError::ActionOutcomeUnknown));
+    let _ = desktop
+        .connection
+        .xtest_fake_input(
+            MOTION_NOTIFY_EVENT,
+            0,
+            0,
+            desktop.root,
+            pointer.root_x,
+            pointer.root_y,
+            0,
+        )
+        .and_then(|cookie| desktop.connection.flush().map(|_| cookie));
+    if flushed.is_err() || outcome.is_err() || release.is_err() {
+        return Err(ReadError::ActionOutcomeUnknown);
+    }
+    Ok(())
+}
+
+pub(super) fn qr_png(config: &UiConfig, target: &Target) -> Result<Vec<u8>, ReadError> {
+    let desktop = Desktop::connect(config, target)?;
+    let area = map_bounds(target.frame, target.bounds, desktop.physical)?;
+    if !(64..=1024).contains(&area.width) || !(64..=1024).contains(&area.height) {
+        return Err(ReadError::QrUnavailable);
+    }
+    desktop.unobscured(area)?;
+    let reply = desktop
+        .connection
+        .get_image(
+            ImageFormat::Z_PIXMAP,
+            desktop.window,
+            (area.x - desktop.physical.x).try_into().map_err(changed)?,
+            (area.y - desktop.physical.y).try_into().map_err(changed)?,
+            area.width.try_into().map_err(changed)?,
+            area.height.try_into().map_err(changed)?,
+            u32::MAX,
+        )
+        .map_err(changed)?
+        .reply()
+        .map_err(changed)?;
+    let setup = desktop.connection.setup();
+    let format = setup
+        .pixmap_formats
+        .iter()
+        .find(|f| f.depth == reply.depth)
+        .ok_or(ReadError::X11Unavailable)?;
+    let visual = setup.roots[desktop.screen]
+        .allowed_depths
+        .iter()
+        .flat_map(|depth| &depth.visuals)
+        .find(|v| v.visual_id == reply.visual && v.class == VisualClass::TRUE_COLOR)
+        .ok_or(ReadError::X11Unavailable)?;
+    let rgb = rgb_pixels(
+        &reply.data,
+        area.width as usize,
+        area.height as usize,
+        format.bits_per_pixel,
+        format.scanline_pad,
+        setup.image_byte_order == ImageOrder::LSB_FIRST,
+        [visual.red_mask, visual.green_mask, visual.blue_mask],
+    )?;
+    let mut png = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut png, area.width as u32, area.height as u32);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().map_err(unavailable)?;
+        writer.write_image_data(&rgb).map_err(unavailable)?;
+    }
+    Ok(png)
+}
+
+fn contains(outer: Rect, inner: Rect) -> bool {
+    outer.has_area()
+        && inner.has_area()
+        && inner.x >= outer.x
+        && inner.y >= outer.y
+        && i64::from(inner.x) + i64::from(inner.width)
+            <= i64::from(outer.x) + i64::from(outer.width)
+        && i64::from(inner.y) + i64::from(inner.height)
+            <= i64::from(outer.y) + i64::from(outer.height)
+}
+
+fn map_bounds(frame: Rect, inner: Rect, physical: Rect) -> Result<Rect, ReadError> {
+    if !contains(frame, inner) || !physical.has_area() {
+        return Err(ReadError::WindowChanged);
+    }
+    let sx = f64::from(physical.width) / f64::from(frame.width);
+    let sy = f64::from(physical.height) / f64::from(frame.height);
+    if !(0.5..=4.0).contains(&sx) || !(0.5..=4.0).contains(&sy) || (sx / sy - 1.0).abs() > 0.03 {
+        return Err(ReadError::WindowChanged);
+    }
+    let x = physical.x + (f64::from(inner.x - frame.x) * sx).round() as i32;
+    let y = physical.y + (f64::from(inner.y - frame.y) * sy).round() as i32;
+    let right = physical.x
+        + ((i64::from(inner.x) + i64::from(inner.width) - i64::from(frame.x)) as f64 * sx).round()
+            as i32;
+    let bottom = physical.y
+        + ((i64::from(inner.y) + i64::from(inner.height) - i64::from(frame.y)) as f64 * sy).round()
+            as i32;
+    let area = Rect {
+        x,
+        y,
+        width: right - x,
+        height: bottom - y,
+    };
+    if !contains(physical, area) {
+        return Err(ReadError::WindowChanged);
+    }
+    Ok(area)
+}
+
+fn rgb_pixels(
+    data: &[u8],
+    width: usize,
+    height: usize,
+    bpp: u8,
+    pad: u8,
+    little: bool,
+    masks: [u32; 3],
+) -> Result<Vec<u8>, ReadError> {
+    if ![24, 32].contains(&bpp)
+        || ![8, 16, 32].contains(&pad)
+        || width > 1024
+        || height > 1024
+        || width == 0
+        || height == 0
+        || masks.contains(&0)
+    {
+        return Err(ReadError::X11Unavailable);
+    }
+    let stride = (width * usize::from(bpp)).div_ceil(usize::from(pad)) * usize::from(pad) / 8;
+    if data.len() < stride * height {
+        return Err(ReadError::X11Unavailable);
+    }
+    let bytes = usize::from(bpp) / 8;
+    let mut rgb = Vec::with_capacity(width * height * 3);
+    for row in data.chunks(stride).take(height) {
+        for pixel in row[..width * bytes].chunks(bytes) {
+            let value = if little {
+                pixel
+                    .iter()
+                    .enumerate()
+                    .fold(0u32, |v, (i, b)| v | (u32::from(*b) << (i * 8)))
+            } else {
+                pixel.iter().fold(0u32, |v, b| (v << 8) | u32::from(*b))
+            };
+            for mask in masks {
+                let shift = mask.trailing_zeros();
+                let maximum = mask >> shift;
+                let channel = (value & mask) >> shift;
+                rgb.push(
+                    ((u64::from(channel) * 255 + u64::from(maximum) / 2) / u64::from(maximum))
+                        as u8,
+                );
+            }
+        }
+    }
+    Ok(rgb)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn maps_widget_relative_to_actual_client_geometry_at_different_dpi() {
+        let frame = Rect {
+            x: 474,
+            y: 194,
+            width: 280,
+            height: 380,
+        };
+        let button = Rect {
+            x: 530,
+            y: 471,
+            width: 168,
+            height: 36,
+        };
+        let actual = Rect {
+            x: 494,
+            y: 202,
+            width: 292,
+            height: 396,
+        };
+        let area = map_bounds(frame, button, actual).unwrap();
+        assert_eq!(
+            area,
+            Rect {
+                x: 552,
+                y: 491,
+                width: 176,
+                height: 37
+            }
+        );
+        assert!(
+            map_bounds(
+                frame,
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: 100,
+                    height: 100
+                },
+                actual
+            )
+            .is_err()
+        );
+        assert!(
+            map_bounds(
+                frame,
+                button,
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: 880,
+                    height: 380
+                }
+            )
+            .is_err()
+        );
+    }
+    #[test]
+    fn converts_endianness_and_scanline_padding_without_returning_padding_pixels() {
+        let masks = [0xff0000, 0xff00, 0xff];
+        let little = rgb_pixels(&[3, 2, 1, 0, 6, 5, 4, 0], 1, 2, 32, 32, true, masks).unwrap();
+        assert_eq!(little, vec![1, 2, 3, 4, 5, 6]);
+        let big = rgb_pixels(&[1, 2, 3, 99, 4, 5, 6, 88], 1, 2, 24, 32, false, masks).unwrap();
+        assert_eq!(big, vec![1, 2, 3, 4, 5, 6]);
+        assert!(rgb_pixels(&[0], 1, 1, 32, 32, true, masks).is_err());
+        assert!(rgb_pixels(&[0; 4], 1, 1, 8, 8, true, masks).is_err());
+    }
+    #[test]
+    fn auth_selects_exact_display_and_refuses_conflicting_or_malformed_entries() {
+        fn entry(display: &[u8], cookie: u8) -> Vec<u8> {
+            let mut data = 256u16.to_be_bytes().to_vec();
+            for item in [
+                b"host".as_slice(),
+                display,
+                b"MIT-MAGIC-COOKIE-1",
+                &[cookie; 16],
+            ] {
+                data.extend_from_slice(&(item.len() as u16).to_be_bytes());
+                data.extend_from_slice(item);
+            }
+            data
+        }
+        let mut data = entry(b"0", 1);
+        data.extend(entry(b"99", 2));
+        assert_eq!(auth_cookie(&data, "99", b"host"), Some(vec![2; 16]));
+        assert!(auth_cookie(&data, "99", b"other").is_none());
+        data.extend(entry(b"99", 3));
+        assert!(auth_cookie(&data, "99", b"host").is_none());
+        assert!(auth_cookie(&[0], "0", b"host").is_none());
+    }
+    #[test]
+    fn silent_x_server_poll_is_bounded_by_connection_deadline() {
+        let (stream, _peer) = UnixStream::pair().unwrap();
+        let (inner, _) = DefaultStream::from_unix_stream(stream).unwrap();
+        let stream = DeadlineStream {
+            inner,
+            deadline: Instant::now() + Duration::from_millis(30),
+        };
+        assert_eq!(
+            stream.poll(PollMode::Readable).unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+    }
+}

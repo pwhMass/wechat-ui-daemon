@@ -30,7 +30,7 @@ fn process_matches(pid: u32, uid: u32) -> bool {
         && fs::read_to_string(format!("{path}/comm")).is_ok_and(|name| name.trim() == "wechat")
 }
 
-fn find_process(config: &UiConfig) -> Result<u32, ReadError> {
+pub(super) fn find_process(config: &UiConfig) -> Result<u32, ReadError> {
     let uid = fs::metadata("/proc/self")
         .map_err(|_| ReadError::ProcessNotFound)?
         .uid();

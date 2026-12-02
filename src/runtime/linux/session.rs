@@ -68,7 +68,17 @@ impl Session {
             ("USER", user.name.as_ref()),
             ("LOGNAME", user.name.as_ref()),
             ("PATH", "/usr/local/bin:/usr/bin:/bin".as_ref()),
-            ("LANG", "C.UTF-8".as_ref()),
+            ("LANG", config.locale.as_ref()),
+            ("LC_ALL", config.locale.as_ref()),
+            (
+                "LANGUAGE",
+                if config.locale == "zh_CN.UTF-8" {
+                    "zh_CN:zh"
+                } else {
+                    "en_US:en"
+                }
+                .as_ref(),
+            ),
             ("QT_QPA_PLATFORM", "xcb".as_ref()),
             ("QT_LINUX_ACCESSIBILITY_ALWAYS_ON", "1".as_ref()),
             ("XDG_RUNTIME_DIR", directory.as_os_str()),
@@ -87,6 +97,7 @@ impl Session {
             "-screen",
             "0",
             "1280x800x24",
+            "-noreset",
             "-nolisten",
             "tcp",
             "-auth",

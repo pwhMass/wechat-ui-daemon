@@ -27,17 +27,29 @@ done
 [[ $run_user =~ ^[a-zA-Z_][a-zA-Z0-9_.-]*$ ]] || fail 'Invalid runtime username.'
 [[ -f $binary && -x $binary ]] || fail "Missing executable: $binary"
 [[ $wechat_path == /* && -f $wechat_path && -x $wechat_path && $wechat_path != *$'\n'* ]] || fail 'WeChat must be an existing executable at an absolute path.'
-for dependency in systemctl systemd-tmpfiles flock getent install sed Xvfb xauth dbus-daemon openbox; do
+for dependency in systemctl systemd-tmpfiles flock getent install sed locale localedef Xvfb xauth dbus-daemon openbox; do
   command -v "$dependency" >/dev/null || fail "Missing dependency: $dependency. Ubuntu runtime packages: xvfb xauth dbus-x11 at-spi2-core openbox libpulse0 fonts-noto-cjk."
 done
 if systemctl is-active --quiet wechat-ui-daemon.service; then
   fail 'Stop wechat-ui-daemon.service before installing an update; an attached external WeChat is not stopped by the daemon.'
 fi
 config=/etc/wechat-ui-daemon/config
+configured_locale=zh_CN.UTF-8
+saved_locale=
 if [[ -e $config ]]; then
   [[ ! -L $config && -f $config ]] || fail 'Existing configuration must be a regular file.'
   configured_user=$(sed -n 's/^[[:space:]]*run_user[[:space:]]*=[[:space:]]*\([^[:space:]]*\)[[:space:]]*$/\1/p' "$config")
   [[ $configured_user == "$run_user" ]] || fail "Existing configuration uses a different fixed user; pass --user $configured_user."
+  saved_locale=$(sed -n 's/^[[:space:]]*locale[[:space:]]*=[[:space:]]*\([^[:space:]]*\)[[:space:]]*$/\1/p' "$config")
+  [[ -z $saved_locale ]] || configured_locale=$saved_locale
+fi
+case "$configured_locale" in
+  zh_CN.UTF-8|en_US.UTF-8|C.UTF-8) ;;
+  *) fail 'Supported locales: zh_CN.UTF-8, en_US.UTF-8, C.UTF-8.' ;;
+esac
+wanted_locale=$(printf '%s' "$configured_locale" | tr '[:upper:]' '[:lower:]' | tr -d '.-')
+if ! locale -a | tr '[:upper:]' '[:lower:]' | tr -d '.-' | awk -v wanted="$wanted_locale" '$0 == wanted {found=1} END {exit !found}'; then
+  localedef -i "${configured_locale%%.*}" -f UTF-8 "$configured_locale" || fail 'Cannot generate locale; install the Ubuntu locales package first.'
 fi
 if ! getent passwd "$run_user" >/dev/null; then
   useradd --system --create-home --home-dir /var/lib/wechat-ui-daemon --shell /usr/sbin/nologin "$run_user"
@@ -57,7 +69,9 @@ systemd-tmpfiles --create "$tmp_rule"
 exec 9<>/run/lock/wechat-ui-daemon.lock
 flock --nonblock 9 || fail 'Another daemon holds the machine-wide lock; stop it before installation.'
 if [[ ! -e $config ]]; then
-  printf 'run_user=%s\nwechat_path=%s\nlisten=127.0.0.1:18700\n' "$run_user" "$wechat_path" > "$config"
+  printf 'run_user=%s\nwechat_path=%s\nlisten=127.0.0.1:18700\nlocale=%s\n' "$run_user" "$wechat_path" "$configured_locale" > "$config"
+elif [[ -z $saved_locale ]]; then
+  printf '\nlocale=%s\n' "$configured_locale" >> "$config"
 fi
 chown root:root "$config"
 chmod 0644 "$config"

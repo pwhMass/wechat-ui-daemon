@@ -20,14 +20,14 @@ fn snapshot() -> UiSnapshot {
         (None, "application", "wechat"),
         (Some(0), "frame", "Weixin"),
         (Some(1), "filler", ""),
-        (Some(2), "label", "File Transfer"),
-        (Some(2), "list", "Messages"),
+        (Some(2), "label", "文件传输助手"),
+        (Some(2), "list", "消息"),
         (Some(4), "list item", "13:58"),
         (Some(4), "list item", "示例正文"),
-        (Some(2), "text", "File Transfer"),
-        (Some(1), "list", "Chats"),
+        (Some(2), "text", "文件传输助手"),
+        (Some(1), "list", "会话"),
         (Some(8), "list item", "其他会话及预览"),
-        (Some(1), "text", "Search"),
+        (Some(1), "text", "搜索"),
     ] {
         let id = snapshot.nodes.len();
         snapshot.nodes.push(UiNode {
@@ -67,7 +67,7 @@ fn snapshot() -> UiSnapshot {
 fn reads_message_rows_without_promoting_preview_or_guessing_metadata() {
     let snapshot = snapshot();
     let result = read_current(&snapshot, 20).unwrap();
-    assert_eq!(result.chat, "File Transfer");
+    assert_eq!(result.chat, "文件传输助手");
     assert_eq!(result.scope, "visible");
     assert_eq!(result.items.len(), 2);
     assert_eq!(result.items[0].text.as_deref(), Some("13:58"));
@@ -99,7 +99,7 @@ fn refuses_ambiguous_areas_and_mismatched_titles() {
         read_current(&snapshot, 20).unwrap_err(),
         ReadError::NoCurrentConversation
     );
-    snapshot.nodes[3].name = "File Transfer".into();
+    snapshot.nodes[3].name = "文件传输助手".into();
     let mut second_list = snapshot.nodes[4].clone();
     second_list.id = snapshot.nodes.len();
     snapshot.nodes.push(second_list);
@@ -156,4 +156,21 @@ fn cyclic_or_missing_ancestors_are_not_visible() {
     assert!(!snapshot.is_visible(&snapshot.nodes[6]));
     snapshot.nodes[2].parent = Some(9999);
     assert!(!snapshot.is_visible(&snapshot.nodes[6]));
+}
+
+#[test]
+fn english_ui_names_remain_supported_as_supplementary_regression() {
+    let mut s = snapshot();
+    for n in &mut s.nodes {
+        n.name = match n.name.as_str() {
+            "文件传输助手" => "File Transfer".into(),
+            "消息" => "Messages".into(),
+            "会话" => "Chats".into(),
+            "搜索" => "Search".into(),
+            _ => n.name.clone(),
+        };
+    }
+    let messages = read_current(&s, 20).unwrap();
+    assert_eq!(messages.chat, "File Transfer");
+    assert_eq!(messages.items.len(), 2);
 }

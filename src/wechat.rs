@@ -13,11 +13,15 @@ pub fn read_current(snapshot: &UiSnapshot, limit: usize) -> Result<CurrentMessag
         return Err(ReadError::IncompleteSnapshot);
     }
 
-    // 名称来自已实测的英文客户端。其他语言需另行验证，不能猜测当前页面。
+    // 中文为主，保留英文别名；其他版本和语言需另行验证。
     let lists: Vec<_> = snapshot
         .nodes
         .iter()
-        .filter(|node| node.role == "list" && node.name == "Messages" && snapshot.is_visible(node))
+        .filter(|node| {
+            node.role == "list"
+                && ["消息", "Messages"].contains(&node.name.as_str())
+                && snapshot.is_visible(node)
+        })
         .collect();
     let list = match lists.as_slice() {
         [] => return Err(ReadError::NoCurrentConversation),
@@ -33,7 +37,7 @@ pub fn read_current(snapshot: &UiSnapshot, limit: usize) -> Result<CurrentMessag
         .filter(|node| {
             node.role == "text"
                 && !node.name.is_empty()
-                && node.name != "Search"
+                && !["搜索", "Search"].contains(&node.name.as_str())
                 && !node.name_truncated
                 && node
                     .interfaces

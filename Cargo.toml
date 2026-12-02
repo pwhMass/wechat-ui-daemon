@@ -15,7 +15,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 atspi = { version = "0.30", default-features = false, features = ["proxies", "tokio"] }
-nix = { version = "0.31", default-features = false, features = ["signal", "process", "user"] }
+nix = { version = "0.31", default-features = false, features = ["signal", "process", "user", "poll"] }
+x11rb = { version = "0.14", features = ["xtest"] }
+png = "0.18"
 
 [dev-dependencies]
 http-body-util = "0.1"

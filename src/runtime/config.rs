@@ -7,6 +7,7 @@ pub struct Config {
     pub run_user: String,
     pub wechat_path: PathBuf,
     pub listen: SocketAddr,
+    pub locale: String,
 }
 
 impl Config {
@@ -15,6 +16,7 @@ impl Config {
             run_user: String::new(),
             wechat_path: "/opt/wechat/wechat".into(),
             listen: "127.0.0.1:18700".parse().expect("constant address"),
+            locale: "zh_CN.UTF-8".into(),
         };
         let mut seen = HashSet::new();
         for line in contents.lines().map(str::trim) {
@@ -30,6 +32,7 @@ impl Config {
                 "run_user" => config.run_user = value.into(),
                 "wechat_path" => config.wechat_path = value.into(),
                 "listen" => config.listen = value.parse().map_err(|_| invalid())?,
+                "locale" => config.locale = value.into(),
                 _ => return Err(invalid()),
             }
         }
@@ -39,6 +42,7 @@ impl Config {
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || b"_-.".contains(&c))
             || !config.wechat_path.is_absolute()
+            || !["zh_CN.UTF-8", "en_US.UTF-8", "C.UTF-8"].contains(&config.locale.as_str())
         {
             return Err(invalid());
         }
@@ -70,6 +74,14 @@ mod tests {
         }
         let config = Config::parse("# comment\nrun_user = wechat-test\n").unwrap();
         assert_eq!(config.run_user, "wechat-test");
+        assert_eq!(config.locale, "zh_CN.UTF-8");
+        assert_eq!(
+            Config::parse("run_user=wechat-test\nlocale=en_US.UTF-8")
+                .unwrap()
+                .locale,
+            "en_US.UTF-8"
+        );
+        assert!(Config::parse("run_user=wechat-test\nlocale=arbitrary").is_err());
         assert_eq!(config.wechat_path, PathBuf::from("/opt/wechat/wechat"));
     }
 }

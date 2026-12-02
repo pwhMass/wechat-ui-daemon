@@ -3,3 +3,4 @@
 run_user=wechat-ui
 wechat_path=/opt/wechat/wechat
 listen=127.0.0.1:18700
+locale=zh_CN.UTF-8

@@ -17,6 +17,12 @@ pub enum ReadError {
     InvalidLimit,
     Busy,
     WorkerUnavailable,
+    LoginUnknown,
+    QrUnavailable,
+    X11Unavailable,
+    WindowChanged,
+    ActionOutcomeUnknown,
+    InvalidLoginRequest,
 }
 
 impl ReadError {
@@ -35,6 +41,12 @@ impl ReadError {
             Self::InvalidLimit => "invalid_limit",
             Self::Busy => "ui_busy",
             Self::WorkerUnavailable => "worker_unavailable",
+            Self::LoginUnknown => "login_state_unknown",
+            Self::QrUnavailable => "login_qr_unavailable",
+            Self::X11Unavailable => "x11_unavailable",
+            Self::WindowChanged => "login_window_changed",
+            Self::ActionOutcomeUnknown => "login_action_outcome_unknown",
+            Self::InvalidLoginRequest => "invalid_login_request",
         }
     }
 }
@@ -55,6 +67,12 @@ impl fmt::Display for ReadError {
             Self::InvalidLimit => "limit must be an integer between 1 and 100",
             Self::Busy => "the bounded UI read queue is full",
             Self::WorkerUnavailable => "the UI read worker is unavailable",
+            Self::LoginUnknown => "the current UI cannot be uniquely identified as a supported login page",
+            Self::QrUnavailable => "no current scannable login QR code is visible; request QR login first or refresh an expired code",
+            Self::X11Unavailable => "cannot access the bound WeChat X11 display or its supported image format",
+            Self::WindowChanged => "the login window is ambiguous, obscured, or changed; inspect status again",
+            Self::ActionOutcomeUnknown => "the login action may have taken effect; query login status before deciding whether to retry",
+            Self::InvalidLoginRequest => "expected a JSON object with method set to auto or qr",
         })
     }
 }
