@@ -437,10 +437,44 @@ pub(super) fn click(config: &UiConfig, target: &Target) -> Result<(), ReadError>
 }
 
 pub(super) fn qr_png(config: &UiConfig, target: &Target) -> Result<Vec<u8>, ReadError> {
+    let pixels = capture_pixels(config, target, 64, ReadError::QrUnavailable)?;
+    let mut png = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut png, pixels.width as u32, pixels.height as u32);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().map_err(unavailable)?;
+        writer.write_image_data(&pixels.rgb).map_err(unavailable)?;
+    }
+    Ok(png)
+}
+
+pub(super) fn outgoing(config: &UiConfig, target: &Target) -> Result<bool, ReadError> {
+    let pixels = capture_pixels(config, target, 1, ReadError::SendOutcomeUnknown)?;
+    Ok(crate::send::outgoing_pixels(
+        &pixels.rgb,
+        pixels.width,
+        pixels.height,
+        target.bounds,
+    ))
+}
+
+struct Pixels {
+    rgb: Vec<u8>,
+    width: usize,
+    height: usize,
+}
+
+fn capture_pixels(
+    config: &UiConfig,
+    target: &Target,
+    minimum: i32,
+    invalid: ReadError,
+) -> Result<Pixels, ReadError> {
     let desktop = Desktop::connect(config, target)?;
     let area = map_bounds(target.frame, target.bounds, desktop.physical)?;
-    if !(64..=1024).contains(&area.width) || !(64..=1024).contains(&area.height) {
-        return Err(ReadError::QrUnavailable);
+    if !(minimum..=1024).contains(&area.width) || !(minimum..=1024).contains(&area.height) {
+        return Err(invalid);
     }
     desktop.unobscured(area)?;
     // GetImage 的位置是客户端窗口内坐标；area 则是根窗口上的像素坐标，需先减去原点。
@@ -479,15 +513,11 @@ pub(super) fn qr_png(config: &UiConfig, target: &Target) -> Result<Vec<u8>, Read
         setup.image_byte_order == ImageOrder::LSB_FIRST,
         [visual.red_mask, visual.green_mask, visual.blue_mask],
     )?;
-    let mut png = Vec::new();
-    {
-        let mut encoder = png::Encoder::new(&mut png, area.width as u32, area.height as u32);
-        encoder.set_color(png::ColorType::Rgb);
-        encoder.set_depth(png::BitDepth::Eight);
-        let mut writer = encoder.write_header().map_err(unavailable)?;
-        writer.write_image_data(&rgb).map_err(unavailable)?;
-    }
-    Ok(png)
+    Ok(Pixels {
+        rgb,
+        width: area.width as usize,
+        height: area.height as usize,
+    })
 }
 
 fn contains(outer: Rect, inner: Rect) -> bool {

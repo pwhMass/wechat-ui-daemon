@@ -17,6 +17,7 @@ use crate::{
     error::ReadError,
     login::{LoginRequest, LoginResult, LoginStatus},
     model::{CurrentMessages, UiSnapshot},
+    send::SendRequest,
     ui::UiService,
     wechat,
 };
@@ -28,6 +29,7 @@ pub fn router(ui: UiService) -> Router {
         .route("/v1/messages/current", get(current_messages))
         .route("/v1/messages/read", post(read_messages))
         .route("/v1/messages/draft", post(prepare_draft))
+        .route("/v1/messages/send", post(send_message))
         .route("/v1/wechat/login/status", get(login_status))
         .route("/v1/wechat/login/qr", get(login_qr))
         .route("/v1/wechat/login/start", post(start_login))
@@ -129,6 +131,15 @@ async fn current_messages(
     wechat::read_current(&snapshot, limit).map(Json)
 }
 
+async fn send_message(
+    State(ui): State<UiService>,
+    request: Result<Json<SendRequest>, JsonRejection>,
+) -> Result<impl IntoResponse, ReadError> {
+    let Json(request) = request.map_err(|_| ReadError::InvalidSendRequest)?;
+    let result = ui.send_message(request).await?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(result)))
+}
+
 impl IntoResponse for ReadError {
     fn into_response(self) -> Response {
         let status = match self {
@@ -149,12 +160,15 @@ impl IntoResponse for ReadError {
             | Self::ConversationNotOpened
             | Self::DraftNotEmpty
             | Self::DraftEditorUnavailable
-            | Self::DraftOutcomeUnknown => StatusCode::CONFLICT,
+            | Self::DraftOutcomeUnknown
+            | Self::SendControlUnavailable
+            | Self::SendOutcomeUnknown => StatusCode::CONFLICT,
             Self::CaptureTimedOut => StatusCode::GATEWAY_TIMEOUT,
             Self::InvalidLimit
             | Self::InvalidLoginRequest
             | Self::InvalidReadRequest
-            | Self::InvalidDraftRequest => StatusCode::BAD_REQUEST,
+            | Self::InvalidDraftRequest
+            | Self::InvalidSendRequest => StatusCode::BAD_REQUEST,
             Self::Busy => StatusCode::TOO_MANY_REQUESTS,
             Self::SessionUnavailable
             | Self::AccessibilityUnavailable

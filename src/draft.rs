@@ -22,17 +22,18 @@ pub struct DraftRequest {
 
 impl DraftRequest {
     pub fn validate(&self) -> Result<(), ReadError> {
-        if !self.target.is_valid()
-            || !(1..=MAX_TEXT_CHARS).contains(&self.text.chars().count())
-            || self
-                .text
-                .chars()
-                .any(|c| c.is_control() && c != '\n' && c != '\t')
-        {
+        if !self.target.is_valid() || !valid_text(&self.text) {
             return Err(ReadError::InvalidDraftRequest);
         }
         Ok(())
     }
+}
+
+pub(crate) fn valid_text(text: &str) -> bool {
+    (1..=MAX_TEXT_CHARS).contains(&text.chars().count())
+        && !text
+            .chars()
+            .any(|c| c.is_control() && c != '\n' && c != '\t')
 }
 
 #[derive(Debug, Serialize)]

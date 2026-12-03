@@ -121,6 +121,57 @@ async fn invalid_drafts_are_rejected_before_accessing_ui() {
     }
 }
 
+#[tokio::test]
+async fn invalid_sends_are_rejected_before_accessing_ui() {
+    let app = http::router(UiService::start(UiConfig::default()));
+    for body in [
+        "not-json",
+        r#"{}"#,
+        r#"{"target":{"kind":"file_transfer"},"text":" \n\t"}"#,
+        r#"{"target":{"kind":"file_transfer"},"text":"正文","repeat":2}"#,
+        r#"{"target":{"kind":"file_transfer"},"text":"\r"}"#,
+        r#"{"target":{"kind":"name","name":""},"text":"正文"}"#,
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/messages/send")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"]["code"], "invalid_send_request");
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+#[tokio::test]
+async fn valid_send_requires_linux_ui() {
+    let app = http::router(UiService::start(UiConfig::default()));
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/messages/send")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"target":{"kind":"file_transfer"},"text":"示例文字"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
+}
+
 #[cfg(not(target_os = "linux"))]
 #[tokio::test]
 async fn valid_draft_requires_linux_ui() {

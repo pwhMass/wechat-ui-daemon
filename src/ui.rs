@@ -14,6 +14,7 @@ use crate::{
     error::ReadError,
     login::{self, LoginMethod, LoginResult, LoginState, LoginStatus, QrImage},
     model::{CurrentMessages, Rect, UiSnapshot},
+    send::{self, SendRequest, SendResult},
     wechat::{self, ConversationTarget, ReadRequest},
 };
 
@@ -96,6 +97,7 @@ enum Request {
     // 切换会话与读取必须是同一条命令，避免别的请求在两步之间切走当前聊天。
     Read(ReadRequest, Reply<CurrentMessages>),
     Draft(DraftRequest, Reply<DraftResult>),
+    Send(SendRequest, Reply<SendResult>),
 }
 
 impl Request {
@@ -107,6 +109,7 @@ impl Request {
             Self::Login(_, reply) => reply.is_closed(),
             Self::Read(_, reply) => reply.is_closed(),
             Self::Draft(_, reply) => reply.is_closed(),
+            Self::Send(_, reply) => reply.is_closed(),
         }
     }
 }
@@ -152,6 +155,9 @@ impl UiService {
                     Request::Draft(request, reply) => {
                         finish(reply, prepare_draft(&config, request).await)
                     }
+                    Request::Send(request, reply) => {
+                        finish(reply, send_message(&config, request).await)
+                    }
                 }
             }
         });
@@ -187,6 +193,10 @@ impl UiService {
     pub async fn prepare_draft(&self, request: DraftRequest) -> Result<DraftResult, ReadError> {
         request.validate()?;
         self.dispatch(|reply| Request::Draft(request, reply)).await
+    }
+    pub async fn send_message(&self, request: SendRequest) -> Result<SendResult, ReadError> {
+        request.validate()?;
+        self.dispatch(|reply| Request::Send(request, reply)).await
     }
 }
 
@@ -294,6 +304,75 @@ async fn capture(config: &UiConfig) -> Result<UiSnapshot, ReadError> {
     #[cfg(not(target_os = "linux"))]
     {
         let _ = config;
+        Err(ReadError::UnsupportedPlatform)
+    }
+}
+
+async fn send_message(config: &UiConfig, request: SendRequest) -> Result<SendResult, ReadError> {
+    // 在当前 worker 内直接复用流程，不能重新排队等待自己的草稿任务，否则会死锁或交错。
+    prepare_draft(
+        config,
+        DraftRequest {
+            target: request.target.clone(),
+            text: request.text.clone(),
+        },
+    )
+    .await?;
+    let before = capture(config).await?;
+    let planned = send::plan(&before, &request.target, &request.text)?;
+    x_action(config, planned.button.clone(), XAction::Focus)
+        .await
+        .map_err(|_| ReadError::SendControlUnavailable)?;
+    let fresh = capture(config).await?;
+    let baseline = send::plan(&fresh, &request.target, &request.text)?;
+    if !planned.same_control(&baseline) {
+        return Err(ReadError::SendControlUnavailable);
+    }
+
+    // 从这里开始只允许一次发送点击；响应丢失也不能重发，后续只读观察。
+    match x_action(config, baseline.button.clone(), XAction::Click).await {
+        Ok(_) | Err(ReadError::ActionOutcomeUnknown) => {}
+        Err(ReadError::WindowChanged) => return Err(ReadError::SendControlUnavailable),
+        Err(error) => return Err(error),
+    }
+    let end = tokio::time::Instant::now() + Duration::from_secs(8);
+    loop {
+        let snapshot = tokio::time::timeout_at(end, capture(config)).await;
+        if let Ok(Ok(after)) = snapshot
+            && let Ok(candidate) =
+                send::candidate(&after, &request.target, &request.text, &baseline)
+            && outgoing_visual(config, candidate.clone())
+                .await
+                .unwrap_or(false)
+        {
+            // 状态图标和输入区可能仍在变化，要求两次结构和局部图像核对一致。
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            if let Ok(Ok(stable)) = tokio::time::timeout_at(end, capture(config)).await
+                && send::candidate(&stable, &request.target, &request.text, &baseline)
+                    .is_ok_and(|next| next == candidate)
+                && outgoing_visual(config, candidate).await.unwrap_or(false)
+            {
+                return Ok(send::result(&stable, &baseline, &request.text));
+            }
+        }
+        if tokio::time::Instant::now() >= end {
+            return Err(ReadError::SendOutcomeUnknown);
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+}
+
+async fn outgoing_visual(config: &UiConfig, target: Target) -> Result<bool, ReadError> {
+    #[cfg(target_os = "linux")]
+    {
+        let config = config.clone();
+        tokio::task::spawn_blocking(move || x11::outgoing(&config, &target))
+            .await
+            .map_err(|_| ReadError::SendOutcomeUnknown)?
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (config, target);
         Err(ReadError::UnsupportedPlatform)
     }
 }

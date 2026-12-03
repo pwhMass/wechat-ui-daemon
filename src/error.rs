@@ -34,6 +34,9 @@ pub enum ReadError {
     DraftNotEmpty,
     DraftEditorUnavailable,
     DraftOutcomeUnknown,
+    InvalidSendRequest,
+    SendControlUnavailable,
+    SendOutcomeUnknown,
 }
 
 impl ReadError {
@@ -69,6 +72,9 @@ impl ReadError {
             Self::DraftNotEmpty => "draft_not_empty",
             Self::DraftEditorUnavailable => "draft_editor_unavailable",
             Self::DraftOutcomeUnknown => "draft_outcome_unknown",
+            Self::InvalidSendRequest => "invalid_send_request",
+            Self::SendControlUnavailable => "send_control_unavailable",
+            Self::SendOutcomeUnknown => "send_outcome_unknown",
         }
     }
 }
@@ -106,6 +112,9 @@ impl fmt::Display for ReadError {
             Self::DraftNotEmpty => "the conversation already has a draft; it was not overwritten",
             Self::DraftEditorUnavailable => "the requested chat has no unique visible, enabled and readable editable text control",
             Self::DraftOutcomeUnknown => "text may have been written but the exact draft could not be verified; inspect the editor before retrying",
+            Self::InvalidSendRequest => "expected a valid target and nonblank text of at most 2000 Unicode scalar values; only newline and tab control characters are allowed",
+            Self::SendControlUnavailable => "the exact draft, message area and unique visible enabled send button could not be verified; no send click was attempted",
+            Self::SendOutcomeUnknown => "a send click may have taken effect but the UI evidence is incomplete; inspect the conversation and do not automatically retry",
         })
     }
 }
