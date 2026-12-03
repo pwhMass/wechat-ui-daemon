@@ -1,0 +1,1323 @@
+{
+  "pid": 1,
+  "captured_at_unix_ms": 42,
+  "elapsed_ms": 1,
+  "truncated": false,
+  "issues": [],
+  "nodes": [
+    {
+      "id": 0,
+      "parent": null,
+      "role": "application",
+      "name": "wechat",
+      "name_truncated": false,
+      "bounds": null,
+      "state": {
+        "showing": true,
+        "visible": true,
+        "enabled": true,
+        "focused": false,
+        "editable": false,
+        "defunct": false
+      },
+      "interfaces": [
+        "org.a11y.atspi.Accessible",
+        "org.a11y.atspi.Application"
+      ],
+      "text": null,
+      "text_truncated": false
+    },
+    {
+      "id": 1,
+      "parent": 0,
+      "role": "frame",
+      "name": "微信",
+      "name_truncated": false,
+      "bounds": {
+        "x": 174,
+        "y": 64,
+        "width": 880,
+        "height": 640
+      },
+      "state": {
+        "showing": true,
+        "visible": true,
+        "enabled": true,
+        "focused": false,
+        "editable": false,
+        "defunct": false
+      },
+      "interfaces": [
+        "org.a11y.atspi.Accessible",
+        "org.a11y.atspi.Action",
+        "org.a11y.atspi.Component"
+      ],
+      "text": null,
+      "text_truncated": false
+    },
+    {
+      "id": 2,
+      "parent": 1,
+      "role": "filler",
+      "name": "",
+      "name_truncated": false,
+      "bounds": {
+        "x": 174,
+        "y": 64,
+        "width": 880,
+        "height": 640
+      },
+      "state": {
+        "showing": true,
+        "visible": true,
+        "enabled": true,
+        "focused": false,
+        "editable": false,
+        "defunct": false
+      },
+      "interfaces": [
+        "org.a11y.atspi.Accessible",
+        "org.a11y.atspi.Action",
+        "org.a11y.atspi.Component"
+      ],
+      "text": null,
+      "text_truncated": false
+    },
+    {
+      "id": 3,
+      "parent": 2,
+      "role": "layered pane",
+      "name": "",
+      "name_truncated": false,
+      "bounds": {
+        "x": 175,
+        "y": 65,
+        "width": 878,
+        "height": 638
+      },
+      "state": {
+        "showing": true,
+        "visible": true,
+        "enabled": true,
+        "focused": false,
+        "editable": false,
+        "defunct": false
+      },
+      "interfaces": [
+        "org.a11y.atspi.Accessible",
+        "org.a11y.atspi.Action",
+        "org.a11y.atspi.Component"
+      ],
+      "text": null,
+      "text_truncated": false
+    },
+    {
+      "id": 4,
+      "parent": 3,
+      "role": "filler",
+      "name": "",
+      "name_truncated": false,
+      "bounds": {
+        "x": 175,
+        "y": 65,
+        "width": 878,
+        "height": 638
+      },
+      "state": {
+        "showing": true,
+        "visible": true,
+        "enabled": true,
+        "focused": false,
+        "editable": false,
+        "defunct": false
+      },
+      "interfaces": [
+        "org.a11y.atspi.Accessible",
+        "org.a11y.atspi.Action",
+        "org.a11y.atspi.Component"
+      ],
+      "text": null,
+      "text_truncated": false
+    },
+    {
+      "id": 5,
+      "parent": 4,
+      "role": "filler",
+      "name": "",
+      "name_truncated": false,
+      "bounds": {
+        "x": 235,
+        "y": 65,
+        "width": 818,
+        "height": 638
+      },
+      "state": {
+        "showing": true,
+        "visible": true,
+        "enabled": true,
+        "focused": false,
+        "editable": false,
+        "defunct": false
+      },
+      "interfaces": [
+        "org.a11y.atspi.Accessible",
+        "org.a11y.atspi.Action",
+        "org.a11y.atspi.Component"
+      ],
+      "text": null,
+      "text_truncated": false
+    },
+    {
+      "id": 6,
+      "parent": 5,
+      "role": "filler",
+      "name": "",
+      "name_truncated": false,
+      "bounds": {
+        "x": 235,
+        "y": 97,
+        "width": 818,
+        "height": 606
+      },
+      "state": {
+        "showing": true,
+        "visible": true,
+        "enabled": true,
+        "focused": false,
+        "editable": false,
+        "defunct": false
+      },
+      "interfaces": [
+        "org.a11y.atspi.Accessible",
+        "org.a11y.atspi.Action",
+        "org.a11y.atspi.Component"
+      ],
+      "text": null,
+      "text_truncated": false
+    },
+    {
+      "id": 7,
+      "parent": 6,
+      "role": "split pane",
+      "name": "",
+      "name_truncated": false,
+      "bounds": {
+        "x": 235,
+        "y": 97,
+        "width": 818,
+        "height": 606
+      },
+      "state": {
+        "showing": true,
+        "visible": true,
+        "enabled": true,
+        "focused": false,
+        "editable": false,
+        "defunct": false
+      },
+      "interfaces": [
+        "org.a11y.atspi.Accessible",
+        "org.a11y.atspi.Action",
+        "org.a11y.atspi.Component"
+      ],
+      "text": null,
+      "text_truncated": false
+    },
+    {
+      "id": 8,
+      "parent": 7,
+      "role": "split pane",
+      "name": "",
+      "name_truncated": false,
+      "bounds": {
+        "x": 235,
+        "y": 97,
+        "width": 818,
+        "height": 606
+      },
+      "state": {
+        "showing": true,
+        "visible": true,
+        "enabled": true,
+        "focused": false,
+        "editable": false,
+        "defunct": false
+      },
+      "interfaces": [
+        "org.a11y.atspi.Accessible",
+        "org.a11y.atspi.Action",
+        "org.a11y.atspi.Component"
+      ],
+      "text": null,
+      "text_truncated": false
+    },
+    {
+      "id": 9,
+      "parent": 8,
+      "role": "layered pane",
+      "name": "",
+      "name_truncated": false,
+      "bounds": {
+        "x": 475,
+        "y": 97,
+        "width": 578,
+        "height": 606
+      },
+      "state": {
+        "showing": true,
+        "visible": true,
+        "enabled": true,
+        "focused": false,
+        "editable": false,
+        "defunct": false
+      },
+      "interfaces": [
+        "org.a11y.atspi.Accessible",
+        "org.a11y.atspi.Action",
+        "org.a11y.atspi.Component"
+      ],
+      "text": null,
+      "text_truncated": false
+    },
+    {
+      "id": 10,
+      "parent": 9,
+      "role": "filler",
+      "name": "",
+      "name_truncated": false,
+      "bounds": {
+        "x": 475,
+        "y": 97,
+        "width": 578,
+        "height": 606
+      },
+      "state": {
+        "showing": true,
+        "visible": true,
+        "enabled": true,
+        "focused": false,
+        "editable": false,
+        "defunct": false
+      },
+      "interfaces": [
+        "org.a11y.atspi.Accessible",
+        "org.a11y.atspi.Action",
+        "org.a11y.atspi.Component"
+      ],
+      "text": null,
+      "text_truncated": false
+    },
+    {
+      "id": 11,
+      "parent": 10,
+      "role": "split pane",
+      "name": "",
+      "name_truncated": false,
+      "bounds": {
+        "x": 475,
+        "y": 97,
+        "width": 578,
+        "height": 606
+      },
+      "state": {
+        "showing": true,
+        "visible": true,
+        "enabled": true,
+        "focused": false,
+        "editable": false,
+        "defunct": false
+      },
+      "interfaces": [
+        "org.a11y.atspi.Accessible",
+        "org.a11y.atspi.Action",
+        "org.a11y.atspi.Component"
+      ],
+      "text": null,
+      "text_truncated": false
+    },
+    {
+      "id": 12,
+      "parent": 11,
+      "role": "layered pane",
+      "name": "",
+      "name_truncated": false,
+      "bounds": {
+        "x": 475,
+        "y": 97,
+        "width": 578,
+        "height": 606
+      },
+      "state": {
+        "showing": true,
+        "visible": true,
+        "enabled": true,
+        "focused": false,
+        "editable": false,
+        "defunct": false
+      },
+      "interfaces": [
+        "org.a11y.atspi.Accessible",
+        "org.a11y.atspi.Action",
+        "org.a11y.atspi.Component"
+      ],
+      "text": null,
+      "text_truncated": false
+    },
+    {
+      "id": 13,
+      "parent": 12,
+      "role": "filler",
+      "name": "",
+      "name_truncated": false,
+      "bounds": {
+        "x": 475,
+        "y": 97,
+        "width": 578,
+        "height": 606
+      },
+      "state": {
+        "showing": true,
+        "visible": true,
+        "enabled": true,
+        "focused": false,
+        "editable": false,
+        "defunct": false
+      },
+      "interfaces": [
+        "org.a11y.atspi.Accessible",
+        "org.a11y.atspi.Action",
+        "org.a11y.atspi.Component"
+      ],
+      "text": null,
+      "text_truncated": false
+    },
+    {
+      "id": 14,
+      "parent": 13,
+      "role": "filler",
+      "name": "",
+      "name_truncated": false,
+      "bounds": {
+        "x": 475,
+        "y": 97,
+        "width": 578,
+        "height": 48
+      },
+      "state": {
+        "showing": true,
+        "visible": true,
+        "enabled": true,
+        "focused": false,
+        "editable": false,
+        "defunct": false
+      },
+      "interfaces": [
+        "org.a11y.atspi.Accessible",
+        "org.a11y.atspi.Action",
+        "org.a11y.atspi.Component"
+      ],
+      "text": null,
+      "text_truncated": false
+    },
+    {
+      "id": 15,
+      "parent": 14,
+      "role": "filler",
+      "name": "",
+      "name_truncated": false,
+      "bounds": {
+        "x": 475,
+        "y": 97,
+        "width": 578,
+        "height": 48
+      },
+      "state": {
+        "showing": true,
+        "visible": true,
+        "enabled": true,
+        "focused": false,
+        "editable": false,
+        "defunct": false
+      },
+      "interfaces": [
+        "org.a11y.atspi.Accessible",
+        "org.a11y.atspi.Action",
+        "org.a11y.atspi.Component"
+      ],
+      "text": null,
+      "text_truncated": false
+    },
+    {
+      "id": 16,
+      "parent": 15,
+      "role": "filler",
+      "name": "",
+      "name_truncated": false,
+      "bounds": {
+        "x": 475,
+        "y": 97,
+        "width": 578,
+        "height": 47
+      },
+      "state": {
+        "showing": true,
+        "visible": true,
+        "enabled": true,
+        "focused": false,
+        "editable": false,
+        "defunct": false
+      },
+      "interfaces": [
+        "org.a11y.atspi.Accessible",
+        "org.a11y.atspi.Action",
+        "org.a11y.atspi.Component"
+      ],
+      "text": null,
+      "text_truncated": false
+    },
+    {
+      "id": 17,
+      "parent": 16,
+      "role": "filler",
+      "name": "",
+      "name_truncated": false,
+      "bounds": {
+        "x": 475,
+        "y": 97,
+        "width": 578,
+        "height": 43
+      },
+      "state": {
+        "showing": true,
+        "visible": true,
+        "enabled": true,
+        "focused": false,
+        "editable": false,
+        "defunct": false
+      },
+      "interfaces": [
+        "org.a11y.atspi.Accessible",
+        "org.a11y.atspi.Action",
+        "org.a11y.atspi.Component"
+      ],
+      "text": null,
+      "text_truncated": false
+    },
+    {
+      "id": 18,
+      "parent": 17,
+      "role": "filler",
+      "name": "",
+      "name_truncated": false,
+      "bounds": {
+        "x": 491,
+        "y": 97,
+        "width": 546,
+        "height": 43
+      },
+      "state": {
+        "showing": true,
+        "visible": true,
+        "enabled": true,
+        "focused": false,
+        "editable": false,
+        "defunct": false
+      },
+      "interfaces": [
+        "org.a11y.atspi.Accessible",
+        "org.a11y.atspi.Action",
+        "org.a11y.atspi.Component"
+      ],
+      "text": null,
+      "text_truncated": false
+    },
+    {
+      "id": 19,
+      "parent": 18,
+      "role": "filler",
+      "name": "",
+      "name_truncated": false,
+      "bounds": {
+        "x": 491,
+        "y": 97,
+        "width": 408,
+        "height": 43
+      },
+      "state": {
+        "showing": true,
+        "visible": true,
+        "enabled": true,
+        "focused": false,
+        "editable": false,
+        "defunct": false
+      },
+      "interfaces": [
+        "org.a11y.atspi.Accessible",
+        "org.a11y.atspi.Action",
+        "org.a11y.atspi.Component"
+      ],
+      "text": null,
+      "text_truncated": false
+    },
+    {
+      "id": 20,
+      "parent": 19,
+      "role": "filler",
+      "name": "",
+      "name_truncated": false,
+      "bounds": {
+        "x": 491,
+        "y": 101,
+        "width": 408,
+        "height": 39
+      },
+      "state": {
+        "showing": true,
+        "visible": true,
+        "enabled": true,
+        "focused": false,
+        "editable": false,
+        "defunct": false
+      },
+      "interfaces": [
+        "org.a11y.atspi.Accessible",
+        "org.a11y.atspi.Action",
+        "org.a11y.atspi.Component"
+      ],
+      "text": null,
+      "text_truncated": false
+    },
+    {
+      "id": 21,
+      "parent": 20,
+      "role": "filler",
+      "name": "",
+      "name_truncated": false,
+      "bounds": {
+        "x": 491,
+        "y": 109,
+        "width": 408,
+        "height": 23
+      },
+      "state": {
+        "showing": true,
+        "visible": true,
+        "enabled": true,
+        "focused": false,
+        "editable": false,
+        "defunct": false
+      },
+      "interfaces": [
+        "org.a11y.atspi.Accessible",
+        "org.a11y.atspi.Action",
+        "org.a11y.atspi.Component"
+      ],
+      "text": null,
+      "text_truncated": false
+    },
+    {
+      "id": 22,
+      "parent": 21,
+      "role": "label",
+      "name": "",
+      "name_truncated": false,
+      "bounds": {
+        "x": 491,
+        "y": 110,
+        "width": 408,
+        "height": 21
+      },
+      "state": {
+        "showing": true,
+        "visible": true,
+        "enabled": true,
+        "focused": false,
+        "editable": false,
+        "defunct": false
+      },
+      "interfaces": [
+        "org.a11y.atspi.Accessible",
+        "org.a11y.atspi.Action",
+        "org.a11y.atspi.Component"
+      ],
+      "text": null,
+      "text_truncated": false
+    },
+    {
+      "id": 23,
+      "parent": 22,
+      "role": "label",
+      "name": "示例群聊",
+      "name_truncated": false,
+      "bounds": {
+        "x": 491,
+        "y": 110,
+        "width": 28,
+        "height": 21
+      },
+      "state": {
+        "showing": true,
+        "visible": true,
+        "enabled": true,
+        "focused": false,
+        "editable": false,
+        "defunct": false
+      },
+      "interfaces": [
+        "org.a11y.atspi.Accessible",
+        "org.a11y.atspi.Action",
+        "org.a11y.atspi.Component"
+      ],
+      "text": null,
+      "text_truncated": false
+    },
+    {
+      "id": 24,
+      "parent": 13,
+      "role": "split pane",
+      "name": "",
+      "name_truncated": false,
+      "bounds": {
+        "x": 475,
+        "y": 145,
+        "width": 578,
+        "height": 558
+      },
+      "state": {
+        "showing": true,
+        "visible": true,
+        "enabled": true,
+        "focused": false,
+        "editable": false,
+        "defunct": false
+      },
+      "interfaces": [
+        "org.a11y.atspi.Accessible",
+        "org.a11y.atspi.Action",
+        "org.a11y.atspi.Component"
+      ],
+      "text": null,
+      "text_truncated": false
+    },
+    {
+      "id": 25,
+      "parent": 24,
+      "role": "filler",
+      "name": "",
+      "name_truncated": false,
+      "bounds": {
+        "x": 475,
+        "y": 563,
+        "width": 578,
+        "height": 140
+      },
+      "state": {
+        "showing": true,
+        "visible": true,
+        "enabled": true,
+        "focused": false,
+        "editable": false,
+        "defunct": false
+      },
+      "interfaces": [
+        "org.a11y.atspi.Accessible",
+        "org.a11y.atspi.Action",
+        "org.a11y.atspi.Component"
+      ],
+      "text": null,
+      "text_truncated": false
+    },
+    {
+      "id": 26,
+      "parent": 25,
+      "role": "filler",
+      "name": "",
+      "name_truncated": false,
+      "bounds": {
+        "x": 475,
+        "y": 563,
+        "width": 578,
+        "height": 140
+      },
+      "state": {
+        "showing": true,
+        "visible": true,
+        "enabled": true,
+        "focused": false,
+        "editable": false,
+        "defunct": false
+      },
+      "interfaces": [
+        "org.a11y.atspi.Accessible",
+        "org.a11y.atspi.Action",
+        "org.a11y.atspi.Component"
+      ],
+      "text": null,
+      "text_truncated": false
+    },
+    {
+      "id": 27,
+      "parent": 26,
+      "role": "filler",
+      "name": "",
+      "name_truncated": false,
+      "bounds": {
+        "x": 475,
+        "y": 563,
+        "width": 578,
+        "height": 140
+      },
+      "state": {
+        "showing": true,
+        "visible": true,
+        "enabled": true,
+        "focused": false,
+        "editable": false,
+        "defunct": false
+      },
+      "interfaces": [
+        "org.a11y.atspi.Accessible",
+        "org.a11y.atspi.Action",
+        "org.a11y.atspi.Component"
+      ],
+      "text": null,
+      "text_truncated": false
+    },
+    {
+      "id": 28,
+      "parent": 27,
+      "role": "filler",
+      "name": "",
+      "name_truncated": false,
+      "bounds": {
+        "x": 483,
+        "y": 564,
+        "width": 562,
+        "height": 87
+      },
+      "state": {
+        "showing": true,
+        "visible": true,
+        "enabled": true,
+        "focused": false,
+        "editable": false,
+        "defunct": false
+      },
+      "interfaces": [
+        "org.a11y.atspi.Accessible",
+        "org.a11y.atspi.Action",
+        "org.a11y.atspi.Component"
+      ],
+      "text": null,
+      "text_truncated": false
+    },
+    {
+      "id": 29,
+      "parent": 28,
+      "role": "text",
+      "name": "示例群聊",
+      "name_truncated": false,
+      "bounds": {
+        "x": 495,
+        "y": 572,
+        "width": 542,
+        "height": 79
+      },
+      "state": {
+        "showing": true,
+        "visible": true,
+        "enabled": true,
+        "focused": true,
+        "editable": true,
+        "defunct": false
+      },
+      "interfaces": [
+        "org.a11y.atspi.Accessible",
+        "org.a11y.atspi.Action",
+        "org.a11y.atspi.Component",
+        "org.a11y.atspi.EditableText",
+        "org.a11y.atspi.Text"
+      ],
+      "text": null,
+      "text_truncated": false
+    },
+    {
+      "id": 30,
+      "parent": 24,
+      "role": "filler",
+      "name": "",
+      "name_truncated": false,
+      "bounds": {
+        "x": 475,
+        "y": 145,
+        "width": 578,
+        "height": 418
+      },
+      "state": {
+        "showing": true,
+        "visible": true,
+        "enabled": true,
+        "focused": false,
+        "editable": false,
+        "defunct": false
+      },
+      "interfaces": [
+        "org.a11y.atspi.Accessible",
+        "org.a11y.atspi.Action",
+        "org.a11y.atspi.Component"
+      ],
+      "text": null,
+      "text_truncated": false
+    },
+    {
+      "id": 31,
+      "parent": 30,
+      "role": "filler",
+      "name": "",
+      "name_truncated": false,
+      "bounds": {
+        "x": 475,
+        "y": 145,
+        "width": 578,
+        "height": 418
+      },
+      "state": {
+        "showing": true,
+        "visible": true,
+        "enabled": true,
+        "focused": false,
+        "editable": false,
+        "defunct": false
+      },
+      "interfaces": [
+        "org.a11y.atspi.Accessible",
+        "org.a11y.atspi.Action",
+        "org.a11y.atspi.Component"
+      ],
+      "text": null,
+      "text_truncated": false
+    },
+    {
+      "id": 32,
+      "parent": 31,
+      "role": "list",
+      "name": "消息",
+      "name_truncated": false,
+      "bounds": {
+        "x": 475,
+        "y": 145,
+        "width": 578,
+        "height": 418
+      },
+      "state": {
+        "showing": true,
+        "visible": true,
+        "enabled": true,
+        "focused": false,
+        "editable": false,
+        "defunct": false
+      },
+      "interfaces": [
+        "org.a11y.atspi.Accessible",
+        "org.a11y.atspi.Action",
+        "org.a11y.atspi.Component"
+      ],
+      "text": null,
+      "text_truncated": false
+    },
+    {
+      "id": 33,
+      "parent": 32,
+      "role": "list item",
+      "name": "示例列表项 1",
+      "name_truncated": false,
+      "bounds": {
+        "x": 475,
+        "y": 145,
+        "width": 578,
+        "height": 41
+      },
+      "state": {
+        "showing": true,
+        "visible": true,
+        "enabled": true,
+        "focused": false,
+        "editable": false,
+        "defunct": false
+      },
+      "interfaces": [
+        "org.a11y.atspi.Accessible",
+        "org.a11y.atspi.Action",
+        "org.a11y.atspi.Component"
+      ],
+      "text": null,
+      "text_truncated": false
+    },
+    {
+      "id": 34,
+      "parent": 32,
+      "role": "list item",
+      "name": "示例列表项 2",
+      "name_truncated": false,
+      "bounds": {
+        "x": 475,
+        "y": 186,
+        "width": 578,
+        "height": 35
+      },
+      "state": {
+        "showing": true,
+        "visible": true,
+        "enabled": true,
+        "focused": false,
+        "editable": false,
+        "defunct": false
+      },
+      "interfaces": [
+        "org.a11y.atspi.Accessible",
+        "org.a11y.atspi.Action",
+        "org.a11y.atspi.Component"
+      ],
+      "text": null,
+      "text_truncated": false
+    },
+    {
+      "id": 35,
+      "parent": 32,
+      "role": "list item",
+      "name": "示例列表项 3",
+      "name_truncated": false,
+      "bounds": {
+        "x": 475,
+        "y": 221,
+        "width": 578,
+        "height": 57
+      },
+      "state": {
+        "showing": true,
+        "visible": true,
+        "enabled": true,
+        "focused": false,
+        "editable": false,
+        "defunct": false
+      },
+      "interfaces": [
+        "org.a11y.atspi.Accessible",
+        "org.a11y.atspi.Action",
+        "org.a11y.atspi.Component"
+      ],
+      "text": null,
+      "text_truncated": false
+    },
+    {
+      "id": 36,
+      "parent": 8,
+      "role": "filler",
+      "name": "",
+      "name_truncated": false,
+      "bounds": {
+        "x": 235,
+        "y": 97,
+        "width": 240,
+        "height": 606
+      },
+      "state": {
+        "showing": true,
+        "visible": true,
+        "enabled": true,
+        "focused": false,
+        "editable": false,
+        "defunct": false
+      },
+      "interfaces": [
+        "org.a11y.atspi.Accessible",
+        "org.a11y.atspi.Action",
+        "org.a11y.atspi.Component"
+      ],
+      "text": null,
+      "text_truncated": false
+    },
+    {
+      "id": 37,
+      "parent": 36,
+      "role": "filler",
+      "name": "",
+      "name_truncated": false,
+      "bounds": {
+        "x": 235,
+        "y": 97,
+        "width": 240,
+        "height": 606
+      },
+      "state": {
+        "showing": true,
+        "visible": true,
+        "enabled": true,
+        "focused": false,
+        "editable": false,
+        "defunct": false
+      },
+      "interfaces": [
+        "org.a11y.atspi.Accessible",
+        "org.a11y.atspi.Action",
+        "org.a11y.atspi.Component"
+      ],
+      "text": null,
+      "text_truncated": false
+    },
+    {
+      "id": 38,
+      "parent": 37,
+      "role": "filler",
+      "name": "",
+      "name_truncated": false,
+      "bounds": {
+        "x": 235,
+        "y": 97,
+        "width": 240,
+        "height": 606
+      },
+      "state": {
+        "showing": true,
+        "visible": true,
+        "enabled": true,
+        "focused": false,
+        "editable": false,
+        "defunct": false
+      },
+      "interfaces": [
+        "org.a11y.atspi.Accessible",
+        "org.a11y.atspi.Action",
+        "org.a11y.atspi.Component"
+      ],
+      "text": null,
+      "text_truncated": false
+    },
+    {
+      "id": 39,
+      "parent": 38,
+      "role": "filler",
+      "name": "",
+      "name_truncated": false,
+      "bounds": {
+        "x": 235,
+        "y": 97,
+        "width": 240,
+        "height": 48
+      },
+      "state": {
+        "showing": true,
+        "visible": true,
+        "enabled": true,
+        "focused": false,
+        "editable": false,
+        "defunct": false
+      },
+      "interfaces": [
+        "org.a11y.atspi.Accessible",
+        "org.a11y.atspi.Action",
+        "org.a11y.atspi.Component"
+      ],
+      "text": null,
+      "text_truncated": false
+    },
+    {
+      "id": 40,
+      "parent": 39,
+      "role": "filler",
+      "name": "",
+      "name_truncated": false,
+      "bounds": {
+        "x": 247,
+        "y": 107,
+        "width": 180,
+        "height": 28
+      },
+      "state": {
+        "showing": true,
+        "visible": true,
+        "enabled": true,
+        "focused": false,
+        "editable": false,
+        "defunct": false
+      },
+      "interfaces": [
+        "org.a11y.atspi.Accessible",
+        "org.a11y.atspi.Action",
+        "org.a11y.atspi.Component"
+      ],
+      "text": null,
+      "text_truncated": false
+    },
+    {
+      "id": 41,
+      "parent": 40,
+      "role": "text",
+      "name": "搜索",
+      "name_truncated": false,
+      "bounds": {
+        "x": 273,
+        "y": 110,
+        "width": 148,
+        "height": 22
+      },
+      "state": {
+        "showing": true,
+        "visible": true,
+        "enabled": true,
+        "focused": false,
+        "editable": true,
+        "defunct": false
+      },
+      "interfaces": [
+        "org.a11y.atspi.Accessible",
+        "org.a11y.atspi.Action",
+        "org.a11y.atspi.Component",
+        "org.a11y.atspi.EditableText",
+        "org.a11y.atspi.Text"
+      ],
+      "text": null,
+      "text_truncated": false
+    },
+    {
+      "id": 42,
+      "parent": 38,
+      "role": "filler",
+      "name": "",
+      "name_truncated": false,
+      "bounds": {
+        "x": 235,
+        "y": 145,
+        "width": 240,
+        "height": 558
+      },
+      "state": {
+        "showing": true,
+        "visible": true,
+        "enabled": true,
+        "focused": false,
+        "editable": false,
+        "defunct": false
+      },
+      "interfaces": [
+        "org.a11y.atspi.Accessible",
+        "org.a11y.atspi.Action",
+        "org.a11y.atspi.Component"
+      ],
+      "text": null,
+      "text_truncated": false
+    },
+    {
+      "id": 43,
+      "parent": 42,
+      "role": "filler",
+      "name": "",
+      "name_truncated": false,
+      "bounds": {
+        "x": 235,
+        "y": 145,
+        "width": 240,
+        "height": 558
+      },
+      "state": {
+        "showing": true,
+        "visible": true,
+        "enabled": true,
+        "focused": false,
+        "editable": false,
+        "defunct": false
+      },
+      "interfaces": [
+        "org.a11y.atspi.Accessible",
+        "org.a11y.atspi.Action",
+        "org.a11y.atspi.Component"
+      ],
+      "text": null,
+      "text_truncated": false
+    },
+    {
+      "id": 44,
+      "parent": 43,
+      "role": "filler",
+      "name": "",
+      "name_truncated": false,
+      "bounds": {
+        "x": 235,
+        "y": 145,
+        "width": 240,
+        "height": 558
+      },
+      "state": {
+        "showing": true,
+        "visible": true,
+        "enabled": true,
+        "focused": false,
+        "editable": false,
+        "defunct": false
+      },
+      "interfaces": [
+        "org.a11y.atspi.Accessible",
+        "org.a11y.atspi.Action",
+        "org.a11y.atspi.Component"
+      ],
+      "text": null,
+      "text_truncated": false
+    },
+    {
+      "id": 45,
+      "parent": 44,
+      "role": "list",
+      "name": "会话",
+      "name_truncated": false,
+      "bounds": {
+        "x": 235,
+        "y": 145,
+        "width": 240,
+        "height": 558
+      },
+      "state": {
+        "showing": true,
+        "visible": true,
+        "enabled": true,
+        "focused": false,
+        "editable": false,
+        "defunct": false
+      },
+      "interfaces": [
+        "org.a11y.atspi.Accessible",
+        "org.a11y.atspi.Action",
+        "org.a11y.atspi.Component"
+      ],
+      "text": null,
+      "text_truncated": false
+    },
+    {
+      "id": 46,
+      "parent": 45,
+      "role": "list item",
+      "name": "示例群聊\n示例预览",
+      "name_truncated": false,
+      "bounds": {
+        "x": 235,
+        "y": 145,
+        "width": 240,
+        "height": 65
+      },
+      "state": {
+        "showing": true,
+        "visible": true,
+        "enabled": true,
+        "focused": false,
+        "editable": false,
+        "defunct": false
+      },
+      "interfaces": [
+        "org.a11y.atspi.Accessible",
+        "org.a11y.atspi.Action",
+        "org.a11y.atspi.Component"
+      ],
+      "text": null,
+      "text_truncated": false
+    }
+  ]
+}

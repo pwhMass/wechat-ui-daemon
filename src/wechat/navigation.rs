@@ -136,6 +136,34 @@ mod tests {
     use super::*;
     use crate::model::{CaptureIssue, UiNode, UiState};
 
+    #[test]
+    fn captured_friend_and_group_layouts_bind_selection_to_the_message_area() {
+        // 来自真实中文客户端的脱敏布局，保留容器层级和裁切边界，防止只在手造平铺树上通过。
+        for (json, name, count) in [
+            (
+                include_str!("../../tests/fixtures/visible-friend.json"),
+                "示例好友",
+                5,
+            ),
+            (
+                include_str!("../../tests/fixtures/visible-group.json"),
+                "示例群聊",
+                3,
+            ),
+        ] {
+            let snapshot: UiSnapshot = serde_json::from_str(json).unwrap();
+            let target = ConversationTarget::Name { name: name.into() };
+            let selected = select(&snapshot, &target).unwrap();
+            let messages = read_selected(&snapshot, &selected, 20).unwrap();
+            assert_eq!(messages.chat, name);
+            assert_eq!(messages.scope, "visible");
+            assert_eq!(messages.items.len(), count);
+            let tail = read_selected(&snapshot, &selected, 2).unwrap();
+            assert!(tail.limited);
+            assert_eq!(tail.items.len(), 2);
+        }
+    }
+
     fn snapshot() -> UiSnapshot {
         let mut s = UiSnapshot {
             pid: 1,
