@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use super::{Target, UiConfig};
-use crate::{error::ReadError, model::Rect};
+use crate::{error::ReadError, model::Rect, telemetry};
 use nix::{
     errno::Errno,
     poll::{PollFd, PollFlags, poll},
@@ -10,6 +10,10 @@ use std::{
     fs,
     io::{self, IoSlice},
     os::{fd::AsFd, unix::net::UnixStream},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use x11rb::{
@@ -28,11 +32,13 @@ const CLICK_HOLD_MS: u32 = 20;
 // 截止时间属于整条连接，握手、读写和多轮 poll 共用预算，不能每次等待读写时重置。
 struct DeadlineStream {
     inner: DefaultStream,
-    deadline: Instant,
+    deadline: Mutex<Instant>,
 }
 impl DeadlineStream {
     fn remaining(&self) -> io::Result<Duration> {
         self.deadline
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .checked_duration_since(Instant::now())
             .filter(|d| !d.is_zero())
             .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "X11 operation timed out"))
@@ -133,119 +139,122 @@ struct Desktop {
 }
 impl Desktop {
     fn connect(config: &UiConfig, target: &Target) -> Result<Self, ReadError> {
-        let pid = super::accessibility::find_process(config)?;
-        // 使用绑定微信自己的 DISPLAY/XAUTHORITY，而不是 SSH 或 daemon 进程的桌面环境。
-        let environment = fs::read(format!("/proc/{pid}/environ")).map_err(unavailable)?;
-        let value = |key: &[u8]| {
-            environment
-                .split(|b| *b == 0)
-                .find_map(|item| item.strip_prefix(key))
-        };
-        let display = std::str::from_utf8(value(b"DISPLAY=").ok_or(ReadError::X11Unavailable)?)
+        telemetry::measure_sync("x11_connect_validate", || {
+            let pid = super::accessibility::find_process(config)?;
+            // 使用绑定微信自己的 DISPLAY/XAUTHORITY，而不是 SSH 或 daemon 进程的桌面环境。
+            let environment = fs::read(format!("/proc/{pid}/environ")).map_err(unavailable)?;
+            let value = |key: &[u8]| {
+                environment
+                    .split(|b| *b == 0)
+                    .find_map(|item| item.strip_prefix(key))
+            };
+            let display = std::str::from_utf8(value(b"DISPLAY=").ok_or(ReadError::X11Unavailable)?)
+                .map_err(unavailable)?;
+            let display = display.strip_prefix(':').ok_or(ReadError::X11Unavailable)?;
+            let (number, screen) = display.split_once('.').unwrap_or((display, "0"));
+            let number: u16 = number.parse().map_err(unavailable)?;
+            let screen: usize = screen.parse().map_err(unavailable)?;
+            let authority = value(b"XAUTHORITY=").ok_or(ReadError::X11Unavailable)?;
+            use std::os::unix::ffi::OsStrExt;
+            let authority =
+                fs::read(std::ffi::OsStr::from_bytes(authority)).map_err(unavailable)?;
+            if authority.len() > 65_536 {
+                return Err(ReadError::X11Unavailable);
+            }
+            let hostname = fs::read_to_string("/proc/sys/kernel/hostname").map_err(unavailable)?;
+            let cookie = auth_cookie(&authority, &number.to_string(), hostname.trim().as_bytes())
+                .ok_or(ReadError::X11Unavailable)?;
+            let stream =
+                UnixStream::connect(format!("/tmp/.X11-unix/X{number}")).map_err(unavailable)?;
+            let (inner, _) = DefaultStream::from_unix_stream(stream).map_err(unavailable)?;
+            let stream = DeadlineStream {
+                inner,
+                deadline: Mutex::new(Instant::now() + Duration::from_secs(8)),
+            };
+            let connection = RustConnection::connect_to_stream_with_auth_info(
+                stream,
+                screen,
+                b"MIT-MAGIC-COOKIE-1".to_vec(),
+                cookie,
+            )
             .map_err(unavailable)?;
-        let display = display.strip_prefix(':').ok_or(ReadError::X11Unavailable)?;
-        let (number, screen) = display.split_once('.').unwrap_or((display, "0"));
-        let number: u16 = number.parse().map_err(unavailable)?;
-        let screen: usize = screen.parse().map_err(unavailable)?;
-        let authority = value(b"XAUTHORITY=").ok_or(ReadError::X11Unavailable)?;
-        use std::os::unix::ffi::OsStrExt;
-        let authority = fs::read(std::ffi::OsStr::from_bytes(authority)).map_err(unavailable)?;
-        if authority.len() > 65_536 {
-            return Err(ReadError::X11Unavailable);
-        }
-        let hostname = fs::read_to_string("/proc/sys/kernel/hostname").map_err(unavailable)?;
-        let cookie = auth_cookie(&authority, &number.to_string(), hostname.trim().as_bytes())
-            .ok_or(ReadError::X11Unavailable)?;
-        let stream =
-            UnixStream::connect(format!("/tmp/.X11-unix/X{number}")).map_err(unavailable)?;
-        let (inner, _) = DefaultStream::from_unix_stream(stream).map_err(unavailable)?;
-        let stream = DeadlineStream {
-            inner,
-            deadline: Instant::now() + Duration::from_secs(8),
-        };
-        let connection = RustConnection::connect_to_stream_with_auth_info(
-            stream,
-            screen,
-            b"MIT-MAGIC-COOKIE-1".to_vec(),
-            cookie,
-        )
-        .map_err(unavailable)?;
-        let root = connection
-            .setup()
-            .roots
-            .get(screen)
-            .ok_or(ReadError::X11Unavailable)?
-            .root;
-        let mut desktop = Self {
-            connection,
-            screen,
-            root,
-            window: 0,
-            physical: Rect {
-                x: 0,
-                y: 0,
-                width: 0,
-                height: 0,
-            },
-            top: 0,
-        };
-        // AT-SPI frame 和 X11 window 没有直接共享的引用，结合 PID、标题及几何匹配。
-        // 仅按标题搜索可能命中另一个微信窗口；匹配结果必须唯一。
-        let windows = desktop.property32(root, "_NET_CLIENT_LIST")?;
-        let mut matched = Vec::new();
-        for window in windows.into_iter().take(128) {
-            if desktop.property32(window, "_NET_WM_PID").ok().as_deref() != Some(&[pid]) {
-                continue;
+            let root = connection
+                .setup()
+                .roots
+                .get(screen)
+                .ok_or(ReadError::X11Unavailable)?
+                .root;
+            let mut desktop = Self {
+                connection,
+                screen,
+                root,
+                window: 0,
+                physical: Rect {
+                    x: 0,
+                    y: 0,
+                    width: 0,
+                    height: 0,
+                },
+                top: 0,
+            };
+            // AT-SPI frame 和 X11 window 没有直接共享的引用，结合 PID、标题及几何匹配。
+            // 仅按标题搜索可能命中另一个微信窗口；匹配结果必须唯一。
+            let windows = desktop.property32(root, "_NET_CLIENT_LIST")?;
+            let mut matched = Vec::new();
+            for window in windows.into_iter().take(128) {
+                if desktop.property32(window, "_NET_WM_PID").ok().as_deref() != Some(&[pid]) {
+                    continue;
+                }
+                let name = desktop
+                    .property(window, "_NET_WM_NAME")
+                    .or_else(|_| desktop.property(window, "WM_NAME"))?;
+                if name != target.frame_name.as_bytes() {
+                    continue;
+                }
+                let attributes = desktop
+                    .connection
+                    .get_window_attributes(window)
+                    .map_err(changed)?
+                    .reply()
+                    .map_err(changed)?;
+                if attributes.map_state != MapState::VIEWABLE {
+                    continue;
+                }
+                let geometry = desktop.geometry(window)?;
+                if map_bounds(target.frame, target.bounds, geometry).is_err() {
+                    continue;
+                }
+                matched.push((window, geometry));
             }
-            let name = desktop
-                .property(window, "_NET_WM_NAME")
-                .or_else(|_| desktop.property(window, "WM_NAME"))?;
-            if name != target.frame_name.as_bytes() {
-                continue;
+            let [(window, physical)] = matched.as_slice() else {
+                return Err(ReadError::WindowChanged);
+            };
+            desktop.window = *window;
+            desktop.physical = *physical;
+            // Openbox 会在客户端窗口外再包一层装饰窗口；根窗口的堆叠顺序使用这层祖先，
+            // 但截图、几何和 PID 核对仍使用真正的客户端窗口。
+            let mut top = desktop.window;
+            for _ in 0..16 {
+                let tree = desktop
+                    .connection
+                    .query_tree(top)
+                    .map_err(changed)?
+                    .reply()
+                    .map_err(changed)?;
+                if tree.parent == root {
+                    desktop.top = top;
+                    break;
+                }
+                if tree.parent == 0 {
+                    break;
+                }
+                top = tree.parent;
             }
-            let attributes = desktop
-                .connection
-                .get_window_attributes(window)
-                .map_err(changed)?
-                .reply()
-                .map_err(changed)?;
-            if attributes.map_state != MapState::VIEWABLE {
-                continue;
+            if desktop.top == 0 {
+                return Err(ReadError::WindowChanged);
             }
-            let geometry = desktop.geometry(window)?;
-            if map_bounds(target.frame, target.bounds, geometry).is_err() {
-                continue;
-            }
-            matched.push((window, geometry));
-        }
-        let [(window, physical)] = matched.as_slice() else {
-            return Err(ReadError::WindowChanged);
-        };
-        desktop.window = *window;
-        desktop.physical = *physical;
-        // Openbox 会在客户端窗口外再包一层装饰窗口；根窗口的堆叠顺序使用这层祖先，
-        // 但截图、几何和 PID 核对仍使用真正的客户端窗口。
-        let mut top = desktop.window;
-        for _ in 0..16 {
-            let tree = desktop
-                .connection
-                .query_tree(top)
-                .map_err(changed)?
-                .reply()
-                .map_err(changed)?;
-            if tree.parent == root {
-                desktop.top = top;
-                break;
-            }
-            if tree.parent == 0 {
-                break;
-            }
-            top = tree.parent;
-        }
-        if desktop.top == 0 {
-            return Err(ReadError::WindowChanged);
-        }
-        Ok(desktop)
+            Ok(desktop)
+        })
     }
     fn atom(&self, name: &str) -> Result<Atom, ReadError> {
         Ok(self
@@ -408,6 +417,9 @@ pub(super) fn click(config: &UiConfig, target: &Target) -> Result<(), ReadError>
         .check()
         .map_err(changed)?;
     // 先提交成对的按下和释放，再等待确认，避免按下请求的回复卡住后无法发出释放。
+    if ["发送", "Send"].contains(&target.name.as_str()) {
+        telemetry::action(true);
+    }
     let press =
         desktop
             .connection
@@ -478,6 +490,7 @@ fn capture_pixels(
     }
     desktop.unobscured(area)?;
     // GetImage 的位置是客户端窗口内坐标；area 则是根窗口上的像素坐标，需先减去原点。
+    let mut image_stage = telemetry::Stage::new("x11_get_image");
     let reply = desktop
         .connection
         .get_image(
@@ -492,6 +505,8 @@ fn capture_pixels(
         .map_err(changed)?
         .reply()
         .map_err(changed)?;
+    image_stage.ok();
+    drop(image_stage);
     let setup = desktop.connection.setup();
     let format = setup
         .pixmap_formats
@@ -504,15 +519,17 @@ fn capture_pixels(
         .flat_map(|depth| &depth.visuals)
         .find(|v| v.visual_id == reply.visual && v.class == VisualClass::TRUE_COLOR)
         .ok_or(ReadError::X11Unavailable)?;
-    let rgb = rgb_pixels(
-        &reply.data,
-        area.width as usize,
-        area.height as usize,
-        format.bits_per_pixel,
-        format.scanline_pad,
-        setup.image_byte_order == ImageOrder::LSB_FIRST,
-        [visual.red_mask, visual.green_mask, visual.blue_mask],
-    )?;
+    let rgb = telemetry::measure_sync("pixel_decode", || {
+        rgb_pixels(
+            &reply.data,
+            area.width as usize,
+            area.height as usize,
+            format.bits_per_pixel,
+            format.scanline_pad,
+            setup.image_byte_order == ImageOrder::LSB_FIRST,
+            [visual.red_mask, visual.green_mask, visual.blue_mask],
+        )
+    })?;
     Ok(Pixels {
         rgb,
         width: area.width as usize,
@@ -615,6 +632,92 @@ fn rgb_pixels(
     Ok(rgb)
 }
 
+// 事件连接与执行连接分开。只有接收线程会重置自己的 I/O 截止时间；点击连接仍共用
+// 从建立起算的 8 秒截止时间，不能因后台监听而取消执行操作的时间限制。
+pub(super) struct GeometryWatch {
+    stop: Arc<AtomicBool>,
+}
+impl GeometryWatch {
+    pub(super) async fn start(
+        config: UiConfig,
+        target: Target,
+        state: Arc<super::invalidation::Invalidation>,
+    ) -> Result<Self, ReadError> {
+        let context = crate::telemetry::Context::current();
+        let desktop = tokio::task::spawn_blocking(move || {
+            context.sync_scope(|| {
+                let desktop = Desktop::connect(&config, &target)?;
+                desktop
+                    .connection
+                    .change_window_attributes(
+                        desktop.window,
+                        &ChangeWindowAttributesAux::new()
+                            .event_mask(EventMask::STRUCTURE_NOTIFY | EventMask::PROPERTY_CHANGE),
+                    )
+                    .map_err(unavailable)?
+                    .check()
+                    .map_err(unavailable)?;
+                desktop
+                    .connection
+                    .change_window_attributes(
+                        desktop.root,
+                        &ChangeWindowAttributesAux::new().event_mask(
+                            EventMask::SUBSTRUCTURE_NOTIFY | EventMask::PROPERTY_CHANGE,
+                        ),
+                    )
+                    .map_err(unavailable)?
+                    .check()
+                    .map_err(unavailable)?;
+                desktop.connection.flush().map_err(unavailable)?;
+                Ok::<_, ReadError>(desktop)
+            })
+        })
+        .await
+        .map_err(|_| ReadError::X11Unavailable)??;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopping = stop.clone();
+        state.geometry_healthy.store(true, Ordering::Release);
+        std::thread::spawn(move || {
+            while !stopping.load(Ordering::Acquire) {
+                *desktop
+                    .connection
+                    .stream()
+                    .deadline
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Instant::now() + Duration::from_secs(8);
+                match desktop.connection.poll_for_event() {
+                    Ok(Some(event)) => {
+                        use x11rb::protocol::Event;
+                        if matches!(&event,Event::DestroyNotify(e) if e.window==desktop.window) {
+                            break;
+                        }
+                        if matches!(
+                            event,
+                            Event::ConfigureNotify(_)
+                                | Event::MapNotify(_)
+                                | Event::UnmapNotify(_)
+                                | Event::DestroyNotify(_)
+                                | Event::ReparentNotify(_)
+                                | Event::PropertyNotify(_)
+                        ) {
+                            state.changed();
+                        }
+                    }
+                    Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                    Err(_) => break,
+                }
+            }
+            state.geometry_lost();
+        });
+        Ok(Self { stop })
+    }
+}
+impl Drop for GeometryWatch {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -714,7 +817,7 @@ mod tests {
         let (inner, _) = DefaultStream::from_unix_stream(stream).unwrap();
         let stream = DeadlineStream {
             inner,
-            deadline: Instant::now() + Duration::from_millis(30),
+            deadline: Mutex::new(Instant::now() + Duration::from_millis(30)),
         };
         assert_eq!(
             stream.poll(PollMode::Readable).unwrap_err().kind(),

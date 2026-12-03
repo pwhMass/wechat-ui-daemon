@@ -16,16 +16,18 @@ use atspi::{
     zbus::{self, Connection, fdo::DBusProxy, proxy::CacheProperties},
 };
 
+mod session;
+pub(super) use session::{SendAccess, Session};
+
 use super::UiConfig;
 use crate::{
     draft::{self, Editor},
     error::ReadError,
-    model::{CaptureIssue, Rect, UiNode, UiSnapshot, UiState},
+    model::{CaptureIssue, MAX_DEPTH, MAX_NODES, Rect, UiNode, UiSnapshot, UiState},
+    telemetry::{self, Stage},
     wechat::ConversationTarget,
 };
 
-const MAX_NODES: usize = 1500;
-const MAX_DEPTH: usize = 32;
 const MAX_TEXT_CHARS: usize = 4096;
 const ROOT: &str = "/org/a11y/atspi/accessible/root";
 
@@ -108,8 +110,8 @@ async fn read_node(
         .cache_properties(CacheProperties::No)
         .build()
         .await?;
-    let role = proxy.get_role().await?.to_string();
-    let states = proxy.get_state().await?;
+    let role = telemetry::node_call(proxy.get_role()).await?.to_string();
+    let states = telemetry::node_call(proxy.get_state()).await?;
     let state = UiState {
         showing: states.contains(State::Showing),
         visible: states.contains(State::Visible),
@@ -123,7 +125,7 @@ async fn read_node(
     if state.defunct || (role != "application" && (!state.showing || !state.visible)) {
         return Ok(None);
     }
-    let interfaces = proxy.get_interfaces().await?;
+    let interfaces = telemetry::node_call(proxy.get_interfaces()).await?;
     let bounds = if interfaces.contains(Interface::Component) {
         let component = ComponentProxy::builder(bus)
             .destination(destination.as_str())?
@@ -131,7 +133,8 @@ async fn read_node(
             .cache_properties(CacheProperties::No)
             .build()
             .await?;
-        let (x, y, width, height) = component.get_extents(CoordType::Screen).await?;
+        let (x, y, width, height) =
+            telemetry::node_call(component.get_extents(CoordType::Screen)).await?;
         let bounds = Rect {
             x,
             y,
@@ -145,7 +148,7 @@ async fn read_node(
     } else {
         None
     };
-    let (name, name_truncated) = capped(proxy.name().await?);
+    let (name, name_truncated) = capped(telemetry::node_call(proxy.name()).await?);
     let (text, text_truncated) = if interfaces.contains(Interface::Text) {
         let text = TextProxy::builder(bus)
             .destination(destination.as_str())?
@@ -153,9 +156,9 @@ async fn read_node(
             .cache_properties(CacheProperties::No)
             .build()
             .await?;
-        let count = text.character_count().await?.max(0) as usize;
+        let count = telemetry::node_call(text.character_count()).await?.max(0) as usize;
         let body = if count > 0 {
-            Some(text.get_text(0, count.min(MAX_TEXT_CHARS) as i32).await?)
+            Some(telemetry::node_call(text.get_text(0, count.min(MAX_TEXT_CHARS) as i32)).await?)
         } else {
             None
         };
@@ -163,7 +166,7 @@ async fn read_node(
     } else {
         (None, false)
     };
-    let children = proxy.get_children().await?;
+    let children = telemetry::node_call(proxy.get_children()).await?;
     Ok(Some((
         UiNode {
             id,
@@ -184,30 +187,109 @@ async fn read_node(
     )))
 }
 
-pub(super) async fn capture(config: &UiConfig) -> Result<UiSnapshot, ReadError> {
-    capture_bound(config)
-        .await
-        .map(|captured| captured.snapshot)
+async fn read_children(
+    bus: &Connection,
+    object: &ObjectRefOwned,
+) -> Result<Vec<ObjectRefOwned>, zbus::Error> {
+    let proxy = AccessibleProxy::builder(bus)
+        .destination(
+            object
+                .name()
+                .ok_or(zbus::Error::Failure("missing owner".into()))?
+                .as_str(),
+        )?
+        .path(object.path().as_str())?
+        .cache_properties(CacheProperties::No)
+        .build()
+        .await?;
+    telemetry::node_call(proxy.get_children()).await
 }
 
-// 连接和对象引用只在一次内部操作中使用，绝不把 D-Bus 引用作为 HTTP 控件 ID 暴露。
+async fn read_name(bus: &Connection, object: &ObjectRefOwned) -> Result<String, zbus::Error> {
+    let proxy = AccessibleProxy::builder(bus)
+        .destination(
+            object
+                .name()
+                .ok_or(zbus::Error::Failure("missing owner".into()))?
+                .as_str(),
+        )?
+        .path(object.path().as_str())?
+        .cache_properties(CacheProperties::No)
+        .build()
+        .await?;
+    telemetry::node_call(proxy.name()).await
+}
+
+/// 非业务祖先只更新可见/启用状态、裁切矩形和直接子项。其名称、Text 和接口不参与发送判断。
+async fn read_structure(
+    bus: &Connection,
+    object: &ObjectRefOwned,
+    old: &UiNode,
+) -> Result<Option<(UiNode, Vec<ObjectRefOwned>)>, zbus::Error> {
+    let destination = object
+        .name()
+        .ok_or(zbus::Error::Failure("missing owner".into()))?;
+    let proxy = AccessibleProxy::builder(bus)
+        .destination(destination.as_str())?
+        .path(object.path().as_str())?
+        .cache_properties(CacheProperties::No)
+        .build()
+        .await?;
+    let states = telemetry::node_call(proxy.get_state()).await?;
+    let state = UiState {
+        showing: states.contains(State::Showing),
+        visible: states.contains(State::Visible),
+        enabled: states.contains(State::Enabled),
+        focused: states.contains(State::Focused),
+        editable: states.contains(State::Editable),
+        defunct: states.contains(State::Defunct),
+    };
+    if state.defunct || !state.showing || !state.visible {
+        return Ok(None);
+    }
+    let component = ComponentProxy::builder(bus)
+        .destination(destination.as_str())?
+        .path(object.path().as_str())?
+        .cache_properties(CacheProperties::No)
+        .build()
+        .await?;
+    let (x, y, width, height) =
+        telemetry::node_call(component.get_extents(CoordType::Screen)).await?;
+    let bounds = Rect {
+        x,
+        y,
+        width,
+        height,
+    };
+    if !bounds.has_area() {
+        return Ok(None);
+    }
+    let children = telemetry::node_call(proxy.get_children()).await?;
+    let mut node = old.clone();
+    node.state = state;
+    node.bounds = Some(bounds);
+    Ok(Some((node, children)))
+}
+
+// 连接和对象引用保留在实例内部，绝不把 D-Bus 引用作为 HTTP 控件 ID 暴露。
+#[derive(Clone)]
 struct Captured {
     snapshot: UiSnapshot,
     bus: Connection,
     objects: Vec<ObjectRefOwned>,
+    children: Vec<Vec<ObjectRefOwned>>,
 }
 
-async fn capture_bound(config: &UiConfig) -> Result<Captured, ReadError> {
-    let started = Instant::now();
-    let captured_at_unix_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64;
-    let pid = find_process(config)?;
+async fn connect_root(config: &UiConfig) -> Result<(Connection, ObjectRefOwned, u32), ReadError> {
+    let pid = telemetry::measure_sync("find_process", || find_process(config))?;
     let address = session_address(config, pid)?;
-    let session = connect(&address)
-        .await
-        .map_err(|_| ReadError::SessionUnavailable)?;
+    let session = telemetry::measure("session_connect", async {
+        connect(&address)
+            .await
+            .map_err(|_| ReadError::SessionUnavailable)
+    })
+    .await?;
+    let mut discovery = Stage::new("a11y_discovery_connect");
     // 会话总线只用于询问 org.a11y.Bus；真正的控件树位于它返回的独立无障碍总线上。
     let a11y = zbus::Proxy::new(&session, "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus")
         .await
@@ -219,6 +301,9 @@ async fn capture_bound(config: &UiConfig) -> Result<Captured, ReadError> {
     let bus = connect(&address)
         .await
         .map_err(|_| ReadError::AccessibilityUnavailable)?;
+    discovery.ok();
+    drop(discovery);
+    let mut registry_stage = Stage::new("registry_lookup");
     let registry = AccessibleProxy::builder(&bus)
         .destination("org.a11y.atspi.Registry")
         .map_err(|_| ReadError::AccessibilityUnavailable)?
@@ -252,83 +337,109 @@ async fn capture_bound(config: &UiConfig) -> Result<Captured, ReadError> {
         return Err(ReadError::WechatNotAccessible);
     }
 
-    let mut snapshot = UiSnapshot {
-        pid,
-        captured_at_unix_ms,
-        elapsed_ms: 0,
-        truncated: false,
-        issues: Vec::new(),
-        nodes: Vec::new(),
-    };
-    let mut stack = vec![(roots.remove(0), None, 0_usize)];
-    let mut seen = HashSet::new();
-    let mut objects = Vec::new();
-    while let Some((object, parent, depth)) = stack.pop() {
-        if object.is_null() {
-            continue;
-        }
-        // 对象路径只在所属 D-Bus 连接内唯一，因此必须连同连接名一起判重。
-        let key = (
-            object.name_as_str().map(str::to_owned),
-            object.path_as_str().to_owned(),
-        );
-        if !seen.insert(key) {
-            continue;
-        }
-        if snapshot.nodes.len() >= MAX_NODES {
-            snapshot.truncated = true;
-            snapshot.issues.push(CaptureIssue {
-                node: parent,
-                code: "node_limit".into(),
-            });
-            break;
-        }
-        if depth > MAX_DEPTH {
-            snapshot.truncated = true;
-            snapshot.issues.push(CaptureIssue {
-                node: parent,
-                code: "depth_limit".into(),
-            });
-            continue;
-        }
-        match read_node(&bus, &object, snapshot.nodes.len(), parent).await {
-            Ok(Some((node, children))) => {
-                let id = node.id;
-                snapshot.nodes.push(node);
-                objects.push(object);
-                stack.extend(
-                    children
-                        .into_iter()
-                        // 栈是后进先出，逆序压入才能保留控件原来的先后顺序。
-                        .rev()
-                        .map(|child| (child, Some(id), depth + 1)),
-                );
-            }
-            Ok(None) => {}
-            Err(_) => snapshot.issues.push(CaptureIssue {
-                node: parent,
-                code: "node_read_failed".into(),
-            }),
-        }
-    }
-    snapshot.elapsed_ms = started.elapsed().as_millis() as u64;
-    Ok(Captured {
-        snapshot,
-        bus,
-        objects,
-    })
+    registry_stage.ok();
+    drop(registry_stage);
+
+    Ok((bus, roots.remove(0), pid))
 }
 
-pub(super) async fn set_draft(
+async fn capture_on(
+    bus: &Connection,
+    root: &ObjectRefOwned,
+    pid: u32,
+) -> Result<Captured, ReadError> {
+    telemetry::measure("capture_bound", async {
+        let started = Instant::now();
+        let captured_at_unix_ms = now_ms();
+        let mut walk = Stage::new("walk_nodes");
+        let mut snapshot = UiSnapshot {
+            pid,
+            captured_at_unix_ms,
+            elapsed_ms: 0,
+            truncated: false,
+            issues: Vec::new(),
+            nodes: Vec::new(),
+            observation: None,
+        };
+        let mut stack = vec![(root.clone(), None, 0_usize)];
+        let mut seen = HashSet::new();
+        let mut objects = Vec::new();
+        let mut links = Vec::new();
+        while let Some((object, parent, depth)) = stack.pop() {
+            if object.is_null() {
+                continue;
+            }
+            // 对象路径只在所属 D-Bus 连接内唯一，因此必须连同连接名一起判重。
+            let key = (
+                object.name_as_str().map(str::to_owned),
+                object.path_as_str().to_owned(),
+            );
+            if !seen.insert(key) {
+                continue;
+            }
+            if snapshot.nodes.len() >= MAX_NODES {
+                snapshot.truncated = true;
+                snapshot.issues.push(CaptureIssue {
+                    node: parent,
+                    code: "node_limit".into(),
+                });
+                break;
+            }
+            if depth > MAX_DEPTH {
+                snapshot.truncated = true;
+                snapshot.issues.push(CaptureIssue {
+                    node: parent,
+                    code: "depth_limit".into(),
+                });
+                continue;
+            }
+            match read_node(bus, &object, snapshot.nodes.len(), parent).await {
+                Ok(Some((node, children))) => {
+                    let id = node.id;
+                    snapshot.nodes.push(node);
+                    objects.push(object);
+                    links.push(children.clone());
+                    stack.extend(
+                        children
+                            .into_iter()
+                            // 栈是后进先出，逆序压入才能保留控件原来的先后顺序。
+                            .rev()
+                            .map(|child| (child, Some(id), depth + 1)),
+                    );
+                }
+                Ok(None) => {}
+                Err(_) => snapshot.issues.push(CaptureIssue {
+                    node: parent,
+                    code: "node_read_failed".into(),
+                }),
+            }
+        }
+        walk.ok();
+        drop(walk);
+        telemetry::capture_stats(
+            snapshot.nodes.len(),
+            snapshot.issues.len(),
+            snapshot.truncated,
+        );
+        snapshot.elapsed_ms = started.elapsed().as_millis() as u64;
+        Ok(Captured {
+            snapshot,
+            bus: bus.clone(),
+            objects,
+            children: links,
+        })
+    })
+    .await
+}
+
+async fn set_draft(
+    captured: Captured,
     config: &UiConfig,
     requested: &ConversationTarget,
     expected: &Editor,
     text: &str,
 ) -> Result<(), ReadError> {
-    // 重新采集后用本次 node_id 找对象；上一次快照中的编号不能作为跨请求操作引用。
-    let captured = tokio::time::timeout(Duration::from_secs(15), capture_bound(config))
-        .await
-        .map_err(|_| ReadError::CaptureTimedOut)??;
+    // node_id 只用于定位 captured 内的引用，写入前仍直接读取该对象，不能相信旧正文。
     let current = draft::prepare(&captured.snapshot, requested)?;
     if !expected.same_target(&current) {
         return Err(ReadError::DraftEditorUnavailable);
@@ -365,11 +476,23 @@ pub(super) async fn set_draft(
     if live.text_truncated || live.text.as_ref().is_some_and(|s| !s.is_empty()) {
         return Err(ReadError::DraftNotEmpty);
     }
-    if find_process(config)? != expected.pid {
+    write_empty_editor(&captured.bus, object, config, expected.pid, text).await
+}
+
+/// 调用方已实时确认目标、接口、可编辑状态及空正文。这里紧接着做最终字符数检查并设置，
+/// 不再完整读取一次同一编辑框；仍只允许一次设置，失败或超时不重试。
+async fn write_empty_editor(
+    bus: &Connection,
+    object: &ObjectRefOwned,
+    config: &UiConfig,
+    expected_pid: u32,
+    text: &str,
+) -> Result<(), ReadError> {
+    if find_process(config)? != expected_pid {
         return Err(ReadError::DraftEditorUnavailable);
     }
     let destination = object.name().ok_or(ReadError::DraftEditorUnavailable)?;
-    let readable = TextProxy::builder(&captured.bus)
+    let readable = TextProxy::builder(bus)
         .destination(destination.as_str())
         .map_err(|_| ReadError::DraftEditorUnavailable)?
         .path(object.path().as_str())
@@ -385,7 +508,7 @@ pub(super) async fn set_draft(
         Ok(n) if n > 0 => return Err(ReadError::DraftNotEmpty),
         _ => return Err(ReadError::DraftEditorUnavailable),
     }
-    let proxy = EditableTextProxy::builder(&captured.bus)
+    let proxy = EditableTextProxy::builder(bus)
         .destination(destination.as_str())
         .map_err(|_| ReadError::DraftEditorUnavailable)?
         .path(object.path().as_str())
@@ -395,8 +518,23 @@ pub(super) async fn set_draft(
         .await
         .map_err(|_| ReadError::DraftEditorUnavailable)?;
     // 只设置文本，不发送按键、回车、剪贴板粘贴或“发送”按钮动作。最多尝试一次。
-    match proxy.set_text_contents(text).await {
+    telemetry::action(false);
+    match telemetry::measure("set_text_once", async {
+        proxy
+            .set_text_contents(text)
+            .await
+            .map_err(|_| ReadError::DraftOutcomeUnknown)
+    })
+    .await
+    {
         Ok(true) => Ok(()),
         _ => Err(ReadError::DraftOutcomeUnknown),
     }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
 }

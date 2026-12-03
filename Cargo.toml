@@ -7,13 +7,14 @@ license = "MIT"
 readme = "README.md"
 
 [dependencies]
-axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "matched-path"] }
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time", "process", "io-util"] }
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+futures-lite = "2"
 atspi = { version = "0.30", default-features = false, features = ["proxies", "tokio"] }
 nix = { version = "0.31", default-features = false, features = ["signal", "process", "user", "poll"] }
 x11rb = { version = "0.14", features = ["xtest"] }

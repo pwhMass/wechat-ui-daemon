@@ -50,8 +50,9 @@ pub(super) async fn run() -> Result<(), Box<dyn std::error::Error>> {
         mode: started.mode,
         wechat_pid: started.identity.pid,
     };
-    let app =
-        http::router(started.ui).route("/v1/runtime", get(move || async move { Json(status) }));
+    let app = crate::telemetry::http(
+        http::routes(started.ui).route("/v1/runtime", get(move || async move { Json(status) })),
+    );
     tracing::info!(address = %listener.local_addr()?, mode = started.mode, wechat_pid = started.identity.pid, "UI runtime ready; HTTP listening (login may still be required)");
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let mut server = std::pin::pin!(

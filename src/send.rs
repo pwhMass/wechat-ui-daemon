@@ -2,6 +2,9 @@
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(any(target_os = "linux", test))]
+pub(crate) mod regions;
+
 use crate::{
     draft,
     error::ReadError,
@@ -275,7 +278,7 @@ mod tests {
     use super::*;
     use crate::model::UiState;
 
-    fn prepared() -> (UiSnapshot, ConversationTarget, String) {
+    pub(super) fn prepared() -> (UiSnapshot, ConversationTarget, String) {
         let mut s: UiSnapshot =
             serde_json::from_str(include_str!("../tests/fixtures/visible-friend.json")).unwrap();
         let text = "示例发送正文".to_owned();
@@ -319,7 +322,7 @@ mod tests {
         )
     }
 
-    fn empty_editor(s: &mut UiSnapshot) {
+    pub(super) fn empty_editor(s: &mut UiSnapshot) {
         s.nodes
             .iter_mut()
             .find(|n| n.role == "text" && n.name == "示例好友")
@@ -327,7 +330,7 @@ mod tests {
             .text = None;
     }
 
-    fn append_row(s: &mut UiSnapshot, text: &str) {
+    pub(super) fn append_row(s: &mut UiSnapshot, text: &str) {
         let list = s
             .nodes
             .iter()

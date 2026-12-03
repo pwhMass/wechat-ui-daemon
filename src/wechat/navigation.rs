@@ -172,6 +172,7 @@ mod tests {
             truncated: false,
             issues: vec![],
             nodes: vec![],
+            observation: None,
         };
         for (parent, role, name, (x, y, width, height)) in [
             (None, "application", "wechat", (0, 0, 900, 700)),

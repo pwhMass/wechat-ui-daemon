@@ -7,5 +7,6 @@ pub mod login;
 pub mod model;
 pub mod runtime;
 pub mod send;
+mod telemetry;
 pub mod ui;
 pub mod wechat;

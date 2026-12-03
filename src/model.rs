@@ -2,6 +2,11 @@
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(any(target_os = "linux", test))]
+pub(crate) const MAX_NODES: usize = 1500;
+#[cfg(any(target_os = "linux", test))]
+pub(crate) const MAX_DEPTH: usize = 32;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rect {
     pub x: i32,
@@ -64,6 +69,21 @@ pub struct UiSnapshot {
     pub truncated: bool,
     pub issues: Vec<CaptureIssue>,
     pub nodes: Vec<UiNode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observation: Option<UiObservation>,
+}
+
+/// checked_cache 只实时检查关键节点，消息内容来自最近完整采集；年龄披露复用边界。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UiObservation {
+    pub instance_generation: u64,
+    pub revision: u64,
+    pub mode: String,
+    pub structure_captured_at_unix_ms: u64,
+    pub structure_age_ms: u64,
+    pub structure_max_age_ms: u64,
+    pub event_watch_healthy: bool,
+    pub geometry_watch_healthy: bool,
 }
 
 impl UiSnapshot {
@@ -122,6 +142,8 @@ pub struct CurrentMessages {
     /// limit 对可见列表项生效，包含 UI 自身的时间分隔项。
     pub limited: bool,
     pub items: Vec<VisibleChatItem>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observation: Option<UiObservation>,
 }
 
 #[derive(Debug, Serialize)]

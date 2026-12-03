@@ -23,6 +23,10 @@ use crate::{
 };
 
 pub fn router(ui: UiService) -> Router {
+    crate::telemetry::http(routes(ui))
+}
+
+pub(crate) fn routes(ui: UiService) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/v1/wechat/ui-tree", get(ui_tree))
@@ -34,6 +38,28 @@ pub fn router(ui: UiService) -> Router {
         .route("/v1/wechat/login/qr", get(login_qr))
         .route("/v1/wechat/login/start", post(start_login))
         .with_state(ui)
+}
+
+/// 诊断服务器仅暴露查询端点，避免压测配置错误触发草稿、发送或登录动作。
+pub fn readonly_router(ui: UiService) -> Router {
+    crate::telemetry::http(readonly_routes().with_state(ui))
+}
+
+/// 显式启用的草稿诊断入口；不暴露发送、登录操作或通用 UI 动作。
+pub fn draft_diagnostic_router(ui: UiService) -> Router {
+    crate::telemetry::http(
+        readonly_routes()
+            .route("/v1/messages/draft", post(prepare_draft))
+            .with_state(ui),
+    )
+}
+
+fn readonly_routes() -> Router<UiService> {
+    Router::new()
+        .route("/health", get(health))
+        .route("/v1/messages/current", get(current_messages))
+        .route("/v1/messages/read", post(read_messages))
+        .route("/v1/wechat/login/status", get(login_status))
 }
 
 #[derive(Serialize)]
@@ -127,8 +153,7 @@ async fn current_messages(
     if !(1..=100).contains(&limit) {
         return Err(ReadError::InvalidLimit);
     }
-    let snapshot = ui.snapshot().await?;
-    wechat::read_current(&snapshot, limit).map(Json)
+    ui.current_messages(limit).await.map(Json)
 }
 
 async fn send_message(

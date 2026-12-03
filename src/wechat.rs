@@ -102,6 +102,7 @@ pub fn read_current(snapshot: &UiSnapshot, limit: usize) -> Result<CurrentMessag
         .collect();
 
     Ok(CurrentMessages {
+        observation: snapshot.observation.clone(),
         chat: editor.name.clone(),
         scope: "visible",
         captured_at_unix_ms: snapshot.captured_at_unix_ms,

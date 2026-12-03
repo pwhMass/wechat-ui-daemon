@@ -15,6 +15,7 @@ fn snapshot() -> UiSnapshot {
         truncated: false,
         issues: vec![],
         nodes: vec![],
+        observation: None,
     };
     for (parent, role, name) in [
         (None, "application", "wechat"),

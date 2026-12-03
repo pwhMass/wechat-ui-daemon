@@ -273,6 +273,7 @@ mod tests {
             truncated: false,
             issues: vec![],
             nodes: vec![],
+            observation: None,
         };
         add(&mut snapshot, None, "application", "wechat");
         add(&mut snapshot, Some(0), "frame", "微信");
