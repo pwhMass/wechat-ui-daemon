@@ -10,10 +10,11 @@ use std::{env, io, time::Duration};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::{
+    draft::{self, DraftRequest, DraftResult},
     error::ReadError,
     login::{self, LoginMethod, LoginResult, LoginState, LoginStatus, QrImage},
     model::{CurrentMessages, Rect, UiSnapshot},
-    wechat::{self, ReadRequest},
+    wechat::{self, ConversationTarget, ReadRequest},
 };
 
 // 一次识别得到的操作目标，同时保存控件矩形和所属窗口，用于后续重新定位、核对。
@@ -94,6 +95,7 @@ enum Request {
     Login(LoginMethod, Reply<LoginResult>),
     // 切换会话与读取必须是同一条命令，避免别的请求在两步之间切走当前聊天。
     Read(ReadRequest, Reply<CurrentMessages>),
+    Draft(DraftRequest, Reply<DraftResult>),
 }
 
 impl Request {
@@ -104,6 +106,7 @@ impl Request {
             Self::Qr(reply) => reply.is_closed(),
             Self::Login(_, reply) => reply.is_closed(),
             Self::Read(_, reply) => reply.is_closed(),
+            Self::Draft(_, reply) => reply.is_closed(),
         }
     }
 }
@@ -146,6 +149,9 @@ impl UiService {
                     Request::Read(request, reply) => {
                         finish(reply, read_target(&config, request).await)
                     }
+                    Request::Draft(request, reply) => {
+                        finish(reply, prepare_draft(&config, request).await)
+                    }
                 }
             }
         });
@@ -178,17 +184,29 @@ impl UiService {
         request.validate()?;
         self.dispatch(|reply| Request::Read(request, reply)).await
     }
+    pub async fn prepare_draft(&self, request: DraftRequest) -> Result<DraftResult, ReadError> {
+        request.validate()?;
+        self.dispatch(|reply| Request::Draft(request, reply)).await
+    }
 }
 
 async fn read_target(
     config: &UiConfig,
     request: ReadRequest,
 ) -> Result<CurrentMessages, ReadError> {
+    let snapshot = open_target(config, &request.target).await?;
+    wechat::read_current(&snapshot, request.limit)
+}
+
+async fn open_target(
+    config: &UiConfig,
+    requested: &ConversationTarget,
+) -> Result<UiSnapshot, ReadError> {
     let snapshot = capture(config).await?;
-    let selected = wechat::navigation::select(&snapshot, &request.target)?;
+    let selected = wechat::navigation::select(&snapshot, requested)?;
     // 已打开正确目标时直接读；再次点击既无必要，也可能影响客户端的手势判定。
-    match wechat::navigation::read_selected(&snapshot, &selected, request.limit) {
-        Ok(messages) => return Ok(messages),
+    match wechat::navigation::read_selected(&snapshot, &selected, 1) {
+        Ok(_) => return Ok(snapshot),
         Err(ReadError::NoCurrentConversation | ReadError::ConversationNotOpened) => {}
         Err(error) => return Err(error),
     }
@@ -201,7 +219,7 @@ async fn read_target(
         .await
         .map_err(navigation_error)?;
     let fresh = capture(config).await?;
-    let ready = wechat::navigation::select(&fresh, &request.target)?;
+    let ready = wechat::navigation::select(&fresh, requested)?;
     // 聚焦可能改变布局或让列表刷新，旧坐标不能直接继续使用。
     // 允许预览内容更新，但标题、控件位置和窗口必须仍与最初选择一致。
     if !selected.same_location(&ready) || snapshot.pid != fresh.pid {
@@ -222,12 +240,12 @@ async fn read_target(
             return Err(ReadError::ConversationChanged);
         }
         // 不能只相信新出现的标题；列表中的目标仍需唯一，且未移动或被替换。
-        let observed = wechat::navigation::select(&after, &request.target)?;
+        let observed = wechat::navigation::select(&after, requested)?;
         if !ready.same_location(&observed) {
             return Err(ReadError::ConversationChanged);
         }
-        match wechat::navigation::read_selected(&after, &observed, request.limit) {
-            Ok(messages) => return Ok(messages),
+        match wechat::navigation::read_selected(&after, &observed, 1) {
+            Ok(_) => return Ok(after),
             Err(ReadError::NoCurrentConversation | ReadError::ConversationNotOpened) => {}
             Err(error) => return Err(error),
         }
@@ -235,6 +253,34 @@ async fn read_target(
             return Err(ReadError::ConversationNotOpened);
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+async fn prepare_draft(config: &UiConfig, request: DraftRequest) -> Result<DraftResult, ReadError> {
+    let snapshot = open_target(config, &request.target).await?;
+    let expected = draft::prepare(&snapshot, &request.target)?;
+    #[cfg(target_os = "linux")]
+    let written = accessibility::set_draft(config, &request.target, &expected, &request.text).await;
+    #[cfg(not(target_os = "linux"))]
+    let written: Result<(), ReadError> = Err(ReadError::UnsupportedPlatform);
+
+    match written {
+        // 即使方法返回超时或 false，内容也可能已改变；只能继续观察，不能再次写入。
+        Ok(()) | Err(ReadError::DraftOutcomeUnknown) => {}
+        Err(error) => return Err(error),
+    }
+    let end = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(Ok(after)) = tokio::time::timeout_at(end, capture(config)).await
+            && after.pid == expected.pid
+            && let Ok(result) = draft::verify(&after, &request.target, &request.text)
+        {
+            return Ok(result);
+        }
+        if tokio::time::Instant::now() >= end {
+            return Err(ReadError::DraftOutcomeUnknown);
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
     }
 }
 

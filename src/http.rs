@@ -13,6 +13,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    draft::DraftRequest,
     error::ReadError,
     login::{LoginRequest, LoginResult, LoginStatus},
     model::{CurrentMessages, UiSnapshot},
@@ -26,6 +27,7 @@ pub fn router(ui: UiService) -> Router {
         .route("/v1/wechat/ui-tree", get(ui_tree))
         .route("/v1/messages/current", get(current_messages))
         .route("/v1/messages/read", post(read_messages))
+        .route("/v1/messages/draft", post(prepare_draft))
         .route("/v1/wechat/login/status", get(login_status))
         .route("/v1/wechat/login/qr", get(login_qr))
         .route("/v1/wechat/login/start", post(start_login))
@@ -105,6 +107,15 @@ async fn read_messages(
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(messages)))
 }
 
+async fn prepare_draft(
+    State(ui): State<UiService>,
+    request: Result<Json<DraftRequest>, JsonRejection>,
+) -> Result<impl IntoResponse, ReadError> {
+    let Json(request) = request.map_err(|_| ReadError::InvalidDraftRequest)?;
+    let result = ui.prepare_draft(request).await?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(result)))
+}
+
 async fn current_messages(
     State(ui): State<UiService>,
     query: Result<Query<ReadOptions>, QueryRejection>,
@@ -135,11 +146,15 @@ impl IntoResponse for ReadError {
             | Self::AmbiguousTarget
             | Self::TargetNotVisible
             | Self::ConversationChanged
-            | Self::ConversationNotOpened => StatusCode::CONFLICT,
+            | Self::ConversationNotOpened
+            | Self::DraftNotEmpty
+            | Self::DraftEditorUnavailable
+            | Self::DraftOutcomeUnknown => StatusCode::CONFLICT,
             Self::CaptureTimedOut => StatusCode::GATEWAY_TIMEOUT,
-            Self::InvalidLimit | Self::InvalidLoginRequest | Self::InvalidReadRequest => {
-                StatusCode::BAD_REQUEST
-            }
+            Self::InvalidLimit
+            | Self::InvalidLoginRequest
+            | Self::InvalidReadRequest
+            | Self::InvalidDraftRequest => StatusCode::BAD_REQUEST,
             Self::Busy => StatusCode::TOO_MANY_REQUESTS,
             Self::SessionUnavailable
             | Self::AccessibilityUnavailable

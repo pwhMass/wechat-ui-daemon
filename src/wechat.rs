@@ -6,7 +6,7 @@ use serde::Deserialize;
 
 use crate::{
     error::ReadError,
-    model::{CurrentMessages, UiSnapshot, VisibleChatItem},
+    model::{CurrentMessages, UiNode, UiSnapshot, VisibleChatItem},
 };
 
 #[derive(Debug, Clone, Deserialize)]
@@ -15,6 +15,19 @@ pub enum ConversationTarget {
     // 必须保留空结构体形式；Serde 的无字段单元变体会忽略额外字段，无法严格拒绝误传参数。
     FileTransfer {},
     Name { name: String },
+}
+
+impl ConversationTarget {
+    pub(crate) fn is_valid(&self) -> bool {
+        match self {
+            Self::FileTransfer {} => true,
+            Self::Name { name } => {
+                !name.trim().is_empty()
+                    && name.chars().count() <= 256
+                    && !name.chars().any(char::is_control)
+            }
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -34,11 +47,7 @@ impl ReadRequest {
         if !(1..=100).contains(&self.limit) {
             return Err(ReadError::InvalidLimit);
         }
-        if let ConversationTarget::Name { name } = &self.target
-            && (name.trim().is_empty()
-                || name.chars().count() > 256
-                || name.chars().any(char::is_control))
-        {
+        if !self.target.is_valid() {
             return Err(ReadError::InvalidReadRequest);
         }
         Ok(())
@@ -49,6 +58,67 @@ pub fn read_current(snapshot: &UiSnapshot, limit: usize) -> Result<CurrentMessag
     if !(1..=100).contains(&limit) {
         return Err(ReadError::InvalidLimit);
     }
+    let conversation = current_conversation(snapshot)?;
+    let list = conversation.list;
+    let editor = conversation.editor;
+
+    // 仅取消息列表的直接子项，并与列表视口相交；侧栏会话预览不属于消息正文。
+    let rows: Vec<_> = snapshot
+        .nodes
+        .iter()
+        .filter(|node| {
+            node.parent == Some(list.id)
+                && node.role == "list item"
+                && snapshot.is_visible(node)
+                && node
+                    .bounds
+                    .zip(list.bounds)
+                    .is_some_and(|(bounds, clip)| bounds.intersects(clip))
+        })
+        .collect();
+    let limited = rows.len() > limit;
+    // 按 UI 原顺序保留最后 N 项，不按文字去重；相同正文可能对应不同消息或时间分隔项。
+    let skip = rows.len().saturating_sub(limit);
+    let items = rows
+        .into_iter()
+        .skip(skip)
+        .map(|node| {
+            let (text, text_truncated) = if !node.name.is_empty() {
+                (Some(node.name.clone()), node.name_truncated)
+            } else {
+                (node.text.clone(), node.text_truncated)
+            };
+            VisibleChatItem {
+                kind: "list_item",
+                text,
+                text_truncated,
+                bounds: node.bounds,
+                // 控件文字不足以可靠推断发送者、收发方向或时间，保留未知而不猜测。
+                sender: None,
+                direction: None,
+                timestamp: None,
+            }
+        })
+        .collect();
+
+    Ok(CurrentMessages {
+        chat: editor.name.clone(),
+        scope: "visible",
+        captured_at_unix_ms: snapshot.captured_at_unix_ms,
+        limited,
+        items,
+    })
+}
+
+// 消息读取和草稿写入共用会话识别，防止两条业务路径对“当前聊天”产生不同判断。
+pub(crate) struct CurrentConversation<'a> {
+    pub list: &'a UiNode,
+    pub editor: &'a UiNode,
+}
+
+pub(crate) fn current_conversation(
+    snapshot: &UiSnapshot,
+) -> Result<CurrentConversation<'_>, ReadError> {
     if snapshot.truncated || !snapshot.issues.is_empty() {
         return Err(ReadError::IncompleteSnapshot);
     }
@@ -105,50 +175,5 @@ pub fn read_current(snapshot: &UiSnapshot, limit: usize) -> Result<CurrentMessag
         return Err(ReadError::NoCurrentConversation);
     }
 
-    // 仅取消息列表的直接子项，并与列表视口相交；侧栏会话预览不属于消息正文。
-    let rows: Vec<_> = snapshot
-        .nodes
-        .iter()
-        .filter(|node| {
-            node.parent == Some(list.id)
-                && node.role == "list item"
-                && snapshot.is_visible(node)
-                && node
-                    .bounds
-                    .zip(list.bounds)
-                    .is_some_and(|(bounds, clip)| bounds.intersects(clip))
-        })
-        .collect();
-    let limited = rows.len() > limit;
-    // 按 UI 原顺序保留最后 N 项，不按文字去重；相同正文可能对应不同消息或时间分隔项。
-    let skip = rows.len().saturating_sub(limit);
-    let items = rows
-        .into_iter()
-        .skip(skip)
-        .map(|node| {
-            let (text, text_truncated) = if !node.name.is_empty() {
-                (Some(node.name.clone()), node.name_truncated)
-            } else {
-                (node.text.clone(), node.text_truncated)
-            };
-            VisibleChatItem {
-                kind: "list_item",
-                text,
-                text_truncated,
-                bounds: node.bounds,
-                // 控件文字不足以可靠推断发送者、收发方向或时间，保留未知而不猜测。
-                sender: None,
-                direction: None,
-                timestamp: None,
-            }
-        })
-        .collect();
-
-    Ok(CurrentMessages {
-        chat: editor.name.clone(),
-        scope: "visible",
-        captured_at_unix_ms: snapshot.captured_at_unix_ms,
-        limited,
-        items,
-    })
+    Ok(CurrentConversation { list, editor })
 }

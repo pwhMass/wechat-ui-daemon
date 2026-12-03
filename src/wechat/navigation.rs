@@ -9,7 +9,7 @@ use crate::{
 };
 
 pub(crate) struct Selection {
-    title: String,
+    pub title: String,
     pub control: Target,
 }
 

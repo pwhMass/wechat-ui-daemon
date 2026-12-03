@@ -9,14 +9,19 @@ use std::{
 
 use atspi::{
     CoordType, Interface, ObjectRefOwned, State,
-    proxy::{accessible::AccessibleProxy, component::ComponentProxy, text::TextProxy},
+    proxy::{
+        accessible::AccessibleProxy, component::ComponentProxy, editable_text::EditableTextProxy,
+        text::TextProxy,
+    },
     zbus::{self, Connection, fdo::DBusProxy, proxy::CacheProperties},
 };
 
 use super::UiConfig;
 use crate::{
+    draft::{self, Editor},
     error::ReadError,
     model::{CaptureIssue, Rect, UiNode, UiSnapshot, UiState},
+    wechat::ConversationTarget,
 };
 
 const MAX_NODES: usize = 1500;
@@ -180,6 +185,19 @@ async fn read_node(
 }
 
 pub(super) async fn capture(config: &UiConfig) -> Result<UiSnapshot, ReadError> {
+    capture_bound(config)
+        .await
+        .map(|captured| captured.snapshot)
+}
+
+// 连接和对象引用只在一次内部操作中使用，绝不把 D-Bus 引用作为 HTTP 控件 ID 暴露。
+struct Captured {
+    snapshot: UiSnapshot,
+    bus: Connection,
+    objects: Vec<ObjectRefOwned>,
+}
+
+async fn capture_bound(config: &UiConfig) -> Result<Captured, ReadError> {
     let started = Instant::now();
     let captured_at_unix_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -244,6 +262,7 @@ pub(super) async fn capture(config: &UiConfig) -> Result<UiSnapshot, ReadError> 
     };
     let mut stack = vec![(roots.remove(0), None, 0_usize)];
     let mut seen = HashSet::new();
+    let mut objects = Vec::new();
     while let Some((object, parent, depth)) = stack.pop() {
         if object.is_null() {
             continue;
@@ -276,6 +295,7 @@ pub(super) async fn capture(config: &UiConfig) -> Result<UiSnapshot, ReadError> 
             Ok(Some((node, children))) => {
                 let id = node.id;
                 snapshot.nodes.push(node);
+                objects.push(object);
                 stack.extend(
                     children
                         .into_iter()
@@ -292,5 +312,91 @@ pub(super) async fn capture(config: &UiConfig) -> Result<UiSnapshot, ReadError> 
         }
     }
     snapshot.elapsed_ms = started.elapsed().as_millis() as u64;
-    Ok(snapshot)
+    Ok(Captured {
+        snapshot,
+        bus,
+        objects,
+    })
+}
+
+pub(super) async fn set_draft(
+    config: &UiConfig,
+    requested: &ConversationTarget,
+    expected: &Editor,
+    text: &str,
+) -> Result<(), ReadError> {
+    // 重新采集后用本次 node_id 找对象；上一次快照中的编号不能作为跨请求操作引用。
+    let captured = tokio::time::timeout(Duration::from_secs(15), capture_bound(config))
+        .await
+        .map_err(|_| ReadError::CaptureTimedOut)??;
+    let current = draft::prepare(&captured.snapshot, requested)?;
+    if !expected.same_target(&current) {
+        return Err(ReadError::DraftEditorUnavailable);
+    }
+    let object = captured
+        .objects
+        .get(current.node_id)
+        .ok_or(ReadError::DraftEditorUnavailable)?;
+    let parent = captured
+        .snapshot
+        .node(current.node_id)
+        .and_then(|n| n.parent);
+    // 在写入前最后核对目标对象的名称、位置、状态和内容。检查与写入不是客户端原子操作，
+    // 串行 worker 只排除本服务请求之间的干扰，不能锁住其他程序或人工操作。
+    let (live, _) = tokio::time::timeout(
+        Duration::from_secs(5),
+        read_node(&captured.bus, object, current.node_id, parent),
+    )
+    .await
+    .map_err(|_| ReadError::CaptureTimedOut)?
+    .map_err(|_| ReadError::DraftEditorUnavailable)?
+    .ok_or(ReadError::DraftEditorUnavailable)?;
+    if live.role != "text"
+        || live.name != expected.control.name
+        || live.bounds != Some(expected.control.bounds)
+        || !live.state.enabled
+        || !live.state.editable
+        || !["org.a11y.atspi.Text", "org.a11y.atspi.EditableText"]
+            .iter()
+            .all(|i| live.interfaces.iter().any(|s| s == i))
+    {
+        return Err(ReadError::DraftEditorUnavailable);
+    }
+    if live.text_truncated || live.text.as_ref().is_some_and(|s| !s.is_empty()) {
+        return Err(ReadError::DraftNotEmpty);
+    }
+    if find_process(config)? != expected.pid {
+        return Err(ReadError::DraftEditorUnavailable);
+    }
+    let destination = object.name().ok_or(ReadError::DraftEditorUnavailable)?;
+    let readable = TextProxy::builder(&captured.bus)
+        .destination(destination.as_str())
+        .map_err(|_| ReadError::DraftEditorUnavailable)?
+        .path(object.path().as_str())
+        .map_err(|_| ReadError::DraftEditorUnavailable)?
+        .cache_properties(CacheProperties::No)
+        .build()
+        .await
+        .map_err(|_| ReadError::DraftEditorUnavailable)?;
+    // 写入前必须直接确认 CharacterCount 为 0；读取层对负计数的兼容处理，
+    // 不能成为把未知内容当成空草稿并覆盖的依据。
+    match readable.character_count().await {
+        Ok(0) => {}
+        Ok(n) if n > 0 => return Err(ReadError::DraftNotEmpty),
+        _ => return Err(ReadError::DraftEditorUnavailable),
+    }
+    let proxy = EditableTextProxy::builder(&captured.bus)
+        .destination(destination.as_str())
+        .map_err(|_| ReadError::DraftEditorUnavailable)?
+        .path(object.path().as_str())
+        .map_err(|_| ReadError::DraftEditorUnavailable)?
+        .cache_properties(CacheProperties::No)
+        .build()
+        .await
+        .map_err(|_| ReadError::DraftEditorUnavailable)?;
+    // 只设置文本，不发送按键、回车、剪贴板粘贴或“发送”按钮动作。最多尝试一次。
+    match proxy.set_text_contents(text).await {
+        Ok(true) => Ok(()),
+        _ => Err(ReadError::DraftOutcomeUnknown),
+    }
 }

@@ -83,6 +83,65 @@ async fn invalid_login_commands_are_rejected_before_accessing_ui() {
 }
 
 #[tokio::test]
+async fn invalid_drafts_are_rejected_before_accessing_ui() {
+    let app = http::router(UiService::start(UiConfig::default()));
+    let mut bodies = vec![
+        "not-json".to_owned(),
+        r#"{}"#.into(),
+        r#"{"target":{"kind":"file_transfer"}}"#.into(),
+        r#"{"target":{"kind":"file_transfer"},"text":""}"#.into(),
+        r#"{"target":{"kind":"name","name":"  "},"text":"草稿"}"#.into(),
+        r#"{"target":{"kind":"file_transfer"},"text":7}"#.into(),
+        r#"{"target":{"kind":"file_transfer"},"text":"草稿","send":true}"#.into(),
+        r#"{"target":{"kind":"file_transfer","extra":1},"text":"草稿"}"#.into(),
+        r#"{"target":{"kind":"file_transfer"},"text":"\u0000"}"#.into(),
+        r#"{"target":{"kind":"file_transfer"},"text":"\r"}"#.into(),
+    ];
+    bodies.push(
+        serde_json::json!({"target":{"kind":"file_transfer"},"text":"字".repeat(2001)}).to_string(),
+    );
+    for body in bodies {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/messages/draft")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"]["code"], "invalid_draft_request");
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+#[tokio::test]
+async fn valid_draft_requires_linux_ui() {
+    let app = http::router(UiService::start(UiConfig::default()));
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/messages/draft")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"target":{"kind":"file_transfer"},"text":"中文\n🙂"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
+}
+
+#[tokio::test]
 async fn invalid_target_reads_are_rejected_before_accessing_ui() {
     let app = http::router(UiService::start(UiConfig::default()));
     let mut invalid = vec![

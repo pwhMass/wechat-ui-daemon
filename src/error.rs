@@ -30,6 +30,10 @@ pub enum ReadError {
     TargetNotVisible,
     ConversationChanged,
     ConversationNotOpened,
+    InvalidDraftRequest,
+    DraftNotEmpty,
+    DraftEditorUnavailable,
+    DraftOutcomeUnknown,
 }
 
 impl ReadError {
@@ -61,6 +65,10 @@ impl ReadError {
             Self::TargetNotVisible => "conversation_not_fully_visible",
             Self::ConversationChanged => "conversation_changed",
             Self::ConversationNotOpened => "conversation_not_opened",
+            Self::InvalidDraftRequest => "invalid_draft_request",
+            Self::DraftNotEmpty => "draft_not_empty",
+            Self::DraftEditorUnavailable => "draft_editor_unavailable",
+            Self::DraftOutcomeUnknown => "draft_outcome_unknown",
         }
     }
 }
@@ -94,6 +102,10 @@ impl fmt::Display for ReadError {
             Self::TargetNotVisible => "the matching row is disabled, truncated or not fully inside its visible chat area",
             Self::ConversationChanged => "the chat list or window changed during selection; inspect the current UI before retrying",
             Self::ConversationNotOpened => "the requested conversation could not be verified; selection may have changed, so inspect the current UI before retrying",
+            Self::InvalidDraftRequest => "expected a valid target and text containing 1 to 2000 Unicode scalar values; only newline and tab control characters are allowed",
+            Self::DraftNotEmpty => "the conversation already has a draft; it was not overwritten",
+            Self::DraftEditorUnavailable => "the requested chat has no unique visible, enabled and readable editable text control",
+            Self::DraftOutcomeUnknown => "text may have been written but the exact draft could not be verified; inspect the editor before retrying",
         })
     }
 }
