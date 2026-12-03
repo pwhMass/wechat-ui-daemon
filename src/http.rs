@@ -25,6 +25,7 @@ pub fn router(ui: UiService) -> Router {
         .route("/health", get(health))
         .route("/v1/wechat/ui-tree", get(ui_tree))
         .route("/v1/messages/current", get(current_messages))
+        .route("/v1/messages/read", post(read_messages))
         .route("/v1/wechat/login/status", get(login_status))
         .route("/v1/wechat/login/qr", get(login_qr))
         .route("/v1/wechat/login/start", post(start_login))
@@ -78,6 +79,8 @@ async fn login_qr(State(ui): State<UiService>) -> Result<Response, ReadError> {
     Ok(response)
 }
 
+// 用 Result 接收提取器的拒绝结果，才能统一转成项目的 JSON 错误，
+// 而不是让 Axum 直接返回默认解析错误正文；业务操作只在参数有效后进入 UI 队列。
 async fn start_login(
     State(ui): State<UiService>,
     request: Result<Json<LoginRequest>, JsonRejection>,
@@ -91,6 +94,15 @@ async fn start_login(
 #[serde(deny_unknown_fields)]
 struct ReadOptions {
     limit: Option<usize>,
+}
+
+async fn read_messages(
+    State(ui): State<UiService>,
+    request: Result<Json<wechat::ReadRequest>, JsonRejection>,
+) -> Result<impl IntoResponse, ReadError> {
+    let Json(request) = request.map_err(|_| ReadError::InvalidReadRequest)?;
+    let messages = ui.read_messages(request).await?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(messages)))
 }
 
 async fn current_messages(
@@ -110,7 +122,7 @@ impl IntoResponse for ReadError {
     fn into_response(self) -> Response {
         let status = match self {
             Self::UnsupportedPlatform => StatusCode::NOT_IMPLEMENTED,
-            Self::ProcessNotFound => StatusCode::NOT_FOUND,
+            Self::ProcessNotFound | Self::TargetNotFound => StatusCode::NOT_FOUND,
             Self::AmbiguousProcesses
             | Self::WechatNotAccessible
             | Self::NoCurrentConversation
@@ -118,9 +130,16 @@ impl IntoResponse for ReadError {
             | Self::LoginUnknown
             | Self::QrUnavailable
             | Self::WindowChanged
-            | Self::ActionOutcomeUnknown => StatusCode::CONFLICT,
+            | Self::ActionOutcomeUnknown
+            | Self::WechatNotLoggedIn
+            | Self::AmbiguousTarget
+            | Self::TargetNotVisible
+            | Self::ConversationChanged
+            | Self::ConversationNotOpened => StatusCode::CONFLICT,
             Self::CaptureTimedOut => StatusCode::GATEWAY_TIMEOUT,
-            Self::InvalidLimit | Self::InvalidLoginRequest => StatusCode::BAD_REQUEST,
+            Self::InvalidLimit | Self::InvalidLoginRequest | Self::InvalidReadRequest => {
+                StatusCode::BAD_REQUEST
+            }
             Self::Busy => StatusCode::TOO_MANY_REQUESTS,
             Self::SessionUnavailable
             | Self::AccessibilityUnavailable

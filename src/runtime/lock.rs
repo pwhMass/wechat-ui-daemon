@@ -3,8 +3,8 @@
 #[cfg(any(target_os = "linux", test))]
 use std::{fs::File, io};
 
-// Keep the descriptor alive for the entire runtime, including child cleanup.
-// Never unlink this file: replacing its inode could permit a second lock owner.
+// 锁随文件描述符存活，必须一直持有到子进程清理结束。
+// 退出时只释放锁、不删除文件；删后重建会产生新 inode，让两个进程分别锁住不同文件。
 #[cfg(any(target_os = "linux", test))]
 pub(super) struct InstanceLock {
     _file: File,

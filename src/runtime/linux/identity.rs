@@ -10,6 +10,7 @@ use std::{
 };
 
 pub(super) fn load_config() -> io::Result<Config> {
+    // 固定运行用户等约束来自这份配置，因此它必须由 root 管理，普通调用者不可改写。
     let parent = fs::symlink_metadata(Path::new(CONFIG_PATH).parent().unwrap())?;
     if !parent.is_dir() || parent.uid() != 0 || parent.mode() & 0o022 != 0 {
         return Err(io::Error::new(
@@ -19,6 +20,7 @@ pub(super) fn load_config() -> io::Result<Config> {
     }
     let file = File::options()
         .read(true)
+        // 拒绝末级符号链接，并在打开后校验文件描述符对应的元数据，而不只检查路径。
         .custom_flags(nix::libc::O_NOFOLLOW)
         .open(CONFIG_PATH)
         .map_err(|_| {
@@ -52,6 +54,7 @@ pub(super) fn fixed_user(config: &Config) -> io::Result<User> {
             "configured runtime user does not exist",
         )
     })?;
+    // 同时检查真实和有效 UID，不接受通过提权身份绕过固定用户的运行约定。
     if user.uid.is_root() || Uid::current() != user.uid || Uid::effective() != user.uid {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -72,6 +75,8 @@ pub(super) fn fixed_user(config: &Config) -> io::Result<User> {
 
 pub(super) fn machine_lock(user: &User) -> io::Result<InstanceLock> {
     let parent = fs::symlink_metadata(Path::new(LOCK_PATH).parent().unwrap())?;
+    // /run/lock 可能允许组写入，但需有 sticky bit 限制其他用户删除锁文件；
+    // 否则有人重建同名文件后，就能绕过旧 inode 上仍被持有的锁。
     if !parent.is_dir()
         || parent.uid() != 0
         || (parent.mode() & 0o022 != 0 && parent.mode() & 0o1000 == 0)
@@ -99,6 +104,7 @@ pub(super) fn machine_lock(user: &User) -> io::Result<InstanceLock> {
 }
 
 pub(super) fn check_runtime_dir(user: &User) -> io::Result<()> {
+    // 目录内有 Xauthority 和客户端日志，要求运行用户独占访问。
     let metadata = fs::symlink_metadata(RUNTIME_DIR)?;
     if !metadata.is_dir() || metadata.uid() != user.uid.as_raw() || metadata.mode() & 0o077 != 0 {
         return Err(io::Error::new(

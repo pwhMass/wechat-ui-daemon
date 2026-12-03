@@ -73,6 +73,8 @@ impl UiSnapshot {
 
     pub fn is_visible(&self, node: &UiNode) -> bool {
         let mut current = Some(node);
+        // 子控件自身可见还不够：隐藏或失效的祖先会使整个分支不可用。
+        // application 是逻辑根，不要求像窗口控件那样具有可见矩形。
         // 有边界的祖先检查也能拒绝无效父节点和循环引用。
         for _ in 0..=self.nodes.len() {
             let Some(item) = current else {

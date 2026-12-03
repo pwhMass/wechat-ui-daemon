@@ -24,7 +24,7 @@ pub(super) async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let user = identity::fixed_user(&config)?;
     let _lock = identity::machine_lock(&user)?;
     identity::check_runtime_dir(&user)?;
-    // Acquire the global lock before binding even an alternate HTTP port.
+    // 先持有全机共享锁，再绑定端口和准备微信；换端口也不能绕过本服务的单实例约定。
     let listener = TcpListener::bind(super::listen_address(&config)?).await?;
     let mut stop = std::pin::pin!(shutdown_signal());
     let mut session = session::Session::default();
@@ -68,6 +68,7 @@ pub(super) async fn run() -> Result<(), Box<dyn std::error::Error>> {
         result = monitor(&mut session, &started.identity) => result,
     };
     let _ = shutdown_tx.send(());
+    // 先通知 HTTP 停止并给在途请求短暂收尾时间，再清理自己创建的桌面和微信进程。
     if !http_finished {
         let _ = timeout(Duration::from_secs(5), &mut server).await;
     }
@@ -96,6 +97,7 @@ async fn prepare(
     session: &mut session::Session,
 ) -> io::Result<Started> {
     let existing = process::select(&process::candidates(user.uid)?)?;
+    // 外部实例只连接、不收编到 Session 的 children；服务停止时不会关闭用户原有微信。
     let (pid, address, mode) = match existing {
         Some(pid) => {
             tracing::info!(
@@ -110,8 +112,8 @@ async fn prepare(
             (pid, Some(address), "managed")
         }
     };
-    // /proc ownership and executable visibility may settle shortly after exec.
-    // Only the child PID we launched is eligible; never adopt a different PID.
+    // exec 初期 /proc 的归属和 exe 可见性可能尚未稳定，托管模式给短暂等待期。
+    // 始终检查本次启动的 PID，不在等待期间悄悄换绑到别的微信。
     let identity_deadline = Instant::now() + Duration::from_secs(5);
     let identity = loop {
         session.check()?;
@@ -141,6 +143,7 @@ async fn prepare(
                 .iter()
                 .any(|node| node.role == "frame" && node.state.showing && !node.state.defunct)
         {
+            // 这里只确认窗口已接入无障碍系统，扫码页也满足条件，不代表账号已登录。
             tracing::info!(wechat_pid = pid, "WeChat accessibility window is available");
             return Ok(Started { ui, identity, mode });
         }

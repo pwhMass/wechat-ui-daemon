@@ -62,6 +62,7 @@ fn session_address(config: &UiConfig, pid: u32) -> Result<String, ReadError> {
     if let Some(address) = &config.session_bus_address {
         return Ok(address.clone());
     }
+    // 已有微信可能不在 daemon 当前 D-Bus 会话中，因此从目标进程获取其实际会话地址。
     let bytes =
         fs::read(format!("/proc/{pid}/environ")).map_err(|_| ReadError::SessionUnavailable)?;
     bytes
@@ -112,6 +113,8 @@ async fn read_node(
         editable: states.contains(State::Editable),
         defunct: states.contains(State::Defunct),
     };
+    // None 表示正常跳过隐藏分支，Err 才是读取失败；失败会写入 issues，防止误报完整快照。
+    // application 是逻辑根，即使它本身没有普通控件的可见状态，也需要继续遍历。
     if state.defunct || (role != "application" && (!state.showing || !state.visible)) {
         return Ok(None);
     }
@@ -187,6 +190,7 @@ pub(super) async fn capture(config: &UiConfig) -> Result<UiSnapshot, ReadError> 
     let session = connect(&address)
         .await
         .map_err(|_| ReadError::SessionUnavailable)?;
+    // 会话总线只用于询问 org.a11y.Bus；真正的控件树位于它返回的独立无障碍总线上。
     let a11y = zbus::Proxy::new(&session, "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus")
         .await
         .map_err(|_| ReadError::AccessibilityUnavailable)?;
@@ -213,6 +217,7 @@ pub(super) async fn capture(config: &UiConfig) -> Result<UiSnapshot, ReadError> 
         .get_children()
         .await
         .map_err(|_| ReadError::AccessibilityUnavailable)?;
+    // 应用名不能确定进程身份；向总线查询连接所属 PID，只遍历绑定微信注册的根。
     let mut roots = Vec::new();
     for application in applications {
         if let Some(name) = application.name()
@@ -243,6 +248,7 @@ pub(super) async fn capture(config: &UiConfig) -> Result<UiSnapshot, ReadError> 
         if object.is_null() {
             continue;
         }
+        // 对象路径只在所属 D-Bus 连接内唯一，因此必须连同连接名一起判重。
         let key = (
             object.name_as_str().map(str::to_owned),
             object.path_as_str().to_owned(),
@@ -273,6 +279,7 @@ pub(super) async fn capture(config: &UiConfig) -> Result<UiSnapshot, ReadError> 
                 stack.extend(
                     children
                         .into_iter()
+                        // 栈是后进先出，逆序压入才能保留控件原来的先后顺序。
                         .rev()
                         .map(|child| (child, Some(id), depth + 1)),
                 );

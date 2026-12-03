@@ -23,6 +23,13 @@ pub enum ReadError {
     WindowChanged,
     ActionOutcomeUnknown,
     InvalidLoginRequest,
+    InvalidReadRequest,
+    WechatNotLoggedIn,
+    TargetNotFound,
+    AmbiguousTarget,
+    TargetNotVisible,
+    ConversationChanged,
+    ConversationNotOpened,
 }
 
 impl ReadError {
@@ -47,6 +54,13 @@ impl ReadError {
             Self::WindowChanged => "login_window_changed",
             Self::ActionOutcomeUnknown => "login_action_outcome_unknown",
             Self::InvalidLoginRequest => "invalid_login_request",
+            Self::InvalidReadRequest => "invalid_read_request",
+            Self::WechatNotLoggedIn => "wechat_not_logged_in",
+            Self::TargetNotFound => "conversation_not_found",
+            Self::AmbiguousTarget => "ambiguous_target_conversation",
+            Self::TargetNotVisible => "conversation_not_fully_visible",
+            Self::ConversationChanged => "conversation_changed",
+            Self::ConversationNotOpened => "conversation_not_opened",
         }
     }
 }
@@ -73,6 +87,13 @@ impl fmt::Display for ReadError {
             Self::WindowChanged => "the login window is ambiguous, obscured, or changed; inspect status again",
             Self::ActionOutcomeUnknown => "the login action may have taken effect; query login status before deciding whether to retry",
             Self::InvalidLoginRequest => "expected a JSON object with method set to auto or qr",
+            Self::InvalidReadRequest => "expected target kind file_transfer or name with a nonblank name of at most 256 characters and no control characters, plus an optional limit",
+            Self::WechatNotLoggedIn => "the current UI is not logged in; complete login before selecting a conversation",
+            Self::TargetNotFound => "no exact title matched in the current visible chat list; this operation does not search or scroll",
+            Self::AmbiguousTarget => "multiple chat rows matched the requested title; the target cannot be uniquely identified",
+            Self::TargetNotVisible => "the matching row is disabled, truncated or not fully inside its visible chat area",
+            Self::ConversationChanged => "the chat list or window changed during selection; inspect the current UI before retrying",
+            Self::ConversationNotOpened => "the requested conversation could not be verified; selection may have changed, so inspect the current UI before retrying",
         })
     }
 }

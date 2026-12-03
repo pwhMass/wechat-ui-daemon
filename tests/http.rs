@@ -81,3 +81,68 @@ async fn invalid_login_commands_are_rejected_before_accessing_ui() {
         assert_eq!(body["error"]["code"], "invalid_login_request");
     }
 }
+
+#[tokio::test]
+async fn invalid_target_reads_are_rejected_before_accessing_ui() {
+    let app = http::router(UiService::start(UiConfig::default()));
+    let mut invalid = vec![
+        "not-json".to_owned(),
+        r#"{}"#.into(),
+        r#"{"target":{"kind":"search","name":"示例"}}"#.into(),
+        r#"{"target":{"kind":"name"}}"#.into(),
+        r#"{"target":{"kind":"name","name":"  "}}"#.into(),
+        r#"{"target":{"kind":"name","name":"示例\n会话"}}"#.into(),
+        r#"{"target":{"kind":"file_transfer","name":"示例"}}"#.into(),
+        r#"{"target":{"kind":"file_transfer"},"extra":1}"#.into(),
+        r#"{"target":{"kind":"file_transfer"},"limit":null}"#.into(),
+        r#"{"target":{"kind":"file_transfer"},"limit":-1}"#.into(),
+        r#"{"target":{"kind":"file_transfer"},"limit":"20"}"#.into(),
+    ];
+    invalid.push(serde_json::json!({"target":{"kind":"name","name":"名".repeat(257)}}).to_string());
+    for (body, code) in invalid
+        .into_iter()
+        .map(|body| (body, "invalid_read_request"))
+        .chain([0, 101].map(|limit| {
+            (
+                serde_json::json!({"target":{"kind":"file_transfer"},"limit":limit}).to_string(),
+                "invalid_limit",
+            )
+        }))
+    {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/messages/read")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"]["code"], code);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+#[tokio::test]
+async fn valid_target_read_with_default_limit_dispatches_to_ui() {
+    let app = http::router(UiService::start(UiConfig::default()));
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/messages/read")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"target":{"kind":"file_transfer"}}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
+}

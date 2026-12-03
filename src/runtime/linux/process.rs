@@ -72,8 +72,8 @@ pub(super) fn candidates(uid: Uid) -> io::Result<Vec<u32>> {
                 .is_ok_and(|name| name.trim() == "wechat"),
         });
     }
-    // A forked helper can briefly retain its parent's comm before exec.
-    // Count live independent roots, rather than treating helpers as instances.
+    // fork 出的辅助进程在 exec 前可能暂时继承 comm=wechat；沿父链排除这些后代，
+    // 只把存活的独立根进程计为实例，避免将客户端启动过程误判为多开。
     Ok(roots(&result))
 }
 
@@ -109,6 +109,8 @@ impl Identity {
 
     pub fn check(&self) -> io::Result<()> {
         let selected = select(&candidates(self.uid)?)?;
+        // 同时核对“唯一实例、PID 启动时间、可执行路径”，防止目标退出后 PID 被复用，
+        // 或运行期间出现另一个实例时，自动化继续操作不再明确的目标。
         let same_start = process_start_time(self.pid).ok() == Some(self.start_time);
         let same_executable = fs::read_link(format!("/proc/{}/exe", self.pid))
             .ok()

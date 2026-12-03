@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: MIT
 
+#[cfg(test)]
+use crate::model::Rect;
 use crate::{
     error::ReadError,
-    model::{Rect, UiNode, UiSnapshot},
+    model::{UiNode, UiSnapshot},
+    ui::Target,
 };
 use serde::{Deserialize, Serialize};
 
@@ -50,14 +53,6 @@ pub struct LoginResult {
 pub struct QrImage {
     pub png: Vec<u8>,
     pub captured_at_unix_ms: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Target {
-    pub frame: Rect,
-    pub frame_name: String,
-    pub bounds: Rect,
-    pub name: String,
 }
 
 struct Observation<'a> {
@@ -112,6 +107,8 @@ fn unique<'a>(nodes: impl Iterator<Item = &'a UiNode>) -> Option<&'a UiNode> {
 }
 
 fn observe(snapshot: &UiSnapshot) -> Observation<'_> {
+    // 从 Unknown 开始，仅在完整快照中确认受支持的控件组合后才改变状态。
+    // 登录状态来自当前 UI，不代表网络在线或手机“已登录设备”页的实时状态。
     let mut result = Observation {
         status: LoginStatus {
             state: LoginState::Unknown,
@@ -129,6 +126,7 @@ fn observe(snapshot: &UiSnapshot) -> Observation<'_> {
     if snapshot.truncated || !snapshot.issues.is_empty() {
         return result;
     }
+    // 多个可见 frame 可能是独立聊天或弹窗，当前不猜哪个窗口可操作。
     let frame = unique(
         snapshot
             .nodes
@@ -180,6 +178,7 @@ fn observe(snapshot: &UiSnapshot) -> Observation<'_> {
     let expired = label(EXPIRED);
     let login_page = result.login.is_some() && result.switch_account.is_some();
     let main = chats && search;
+    // 同时出现主界面和登录标记，可能是页面切换中的混合快照，应继续报告 Unknown。
     if main && (scan || confirm || expired || login_page) {
         return result;
     }
@@ -243,6 +242,7 @@ pub(crate) fn plan(
     let observation = observe(snapshot);
     let (action, node) = match observation.status.state {
         LoginState::LoggedIn | LoginState::WaitingForConfirmation | LoginState::WaitingForScan => {
+            // 这些状态无需再点击；尤其不能为了 qr 请求而退出已登录账号。
             return Ok(None);
         }
         LoginState::LoginRequired => match method {

@@ -1,9 +1,49 @@
 // SPDX-License-Identifier: MIT
 
+pub(crate) mod navigation;
+
+use serde::Deserialize;
+
 use crate::{
     error::ReadError,
     model::{CurrentMessages, UiSnapshot, VisibleChatItem},
 };
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ConversationTarget {
+    // 必须保留空结构体形式；Serde 的无字段单元变体会忽略额外字段，无法严格拒绝误传参数。
+    FileTransfer {},
+    Name { name: String },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadRequest {
+    pub target: ConversationTarget,
+    #[serde(default = "default_limit")]
+    pub limit: usize,
+}
+
+fn default_limit() -> usize {
+    20
+}
+
+impl ReadRequest {
+    pub fn validate(&self) -> Result<(), ReadError> {
+        if !(1..=100).contains(&self.limit) {
+            return Err(ReadError::InvalidLimit);
+        }
+        if let ConversationTarget::Name { name } = &self.target
+            && (name.trim().is_empty()
+                || name.chars().count() > 256
+                || name.chars().any(char::is_control))
+        {
+            return Err(ReadError::InvalidReadRequest);
+        }
+        Ok(())
+    }
+}
 
 pub fn read_current(snapshot: &UiSnapshot, limit: usize) -> Result<CurrentMessages, ReadError> {
     if !(1..=100).contains(&limit) {
@@ -31,6 +71,8 @@ pub fn read_current(snapshot: &UiSnapshot, limit: usize) -> Result<CurrentMessag
     let frame = snapshot
         .frame_of(list)
         .ok_or(ReadError::NoCurrentConversation)?;
+    // 当前实测布局中，聊天编辑框名称等于会话名；搜索框也实现 EditableText，必须排除。
+    // 编辑框、消息列表和同名标题还必须处于同一 frame，不能跨窗口拼凑出一个会话。
     let editors: Vec<_> = snapshot
         .nodes
         .iter()
@@ -63,6 +105,7 @@ pub fn read_current(snapshot: &UiSnapshot, limit: usize) -> Result<CurrentMessag
         return Err(ReadError::NoCurrentConversation);
     }
 
+    // 仅取消息列表的直接子项，并与列表视口相交；侧栏会话预览不属于消息正文。
     let rows: Vec<_> = snapshot
         .nodes
         .iter()
@@ -77,6 +120,7 @@ pub fn read_current(snapshot: &UiSnapshot, limit: usize) -> Result<CurrentMessag
         })
         .collect();
     let limited = rows.len() > limit;
+    // 按 UI 原顺序保留最后 N 项，不按文字去重；相同正文可能对应不同消息或时间分隔项。
     let skip = rows.len().saturating_sub(limit);
     let items = rows
         .into_iter()
@@ -92,6 +136,7 @@ pub fn read_current(snapshot: &UiSnapshot, limit: usize) -> Result<CurrentMessag
                 text,
                 text_truncated,
                 bounds: node.bounds,
+                // 控件文字不足以可靠推断发送者、收发方向或时间，保留未知而不猜测。
                 sender: None,
                 direction: None,
                 timestamp: None,

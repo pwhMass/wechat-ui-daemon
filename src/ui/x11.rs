@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
-use super::UiConfig;
-use crate::{error::ReadError, login::Target, model::Rect};
+use super::{Target, UiConfig};
+use crate::{error::ReadError, model::Rect};
 use nix::{
     errno::Errno,
     poll::{PollFd, PollFlags, poll},
@@ -21,6 +21,11 @@ use x11rb::{
 
 type XConnection = RustConnection<DeadlineStream>;
 
+// 给按下/释放留出可观察的间隔。延迟由 XTEST 在服务器执行，两个事件仍一起提交；
+// 不能改成客户端先 sleep 再发送释放，否则中途失败可能遗留按住状态。
+const CLICK_HOLD_MS: u32 = 20;
+
+// 截止时间属于整条连接，握手、读写和多轮 poll 共用预算，不能每次等待读写时重置。
 struct DeadlineStream {
     inner: DefaultStream,
     deadline: Instant,
@@ -53,6 +58,7 @@ impl Stream for DeadlineStream {
                     ));
                 }
                 Ok(_) => return Ok(()),
+                // 信号打断 poll 后重算剩余预算，而不是从头再等完整的超时时长。
                 Err(Errno::EINTR) => continue,
                 Err(error) => return Err(io::Error::from_raw_os_error(error as i32)),
             }
@@ -84,6 +90,7 @@ fn changed<T>(_: T) -> ReadError {
 }
 
 fn auth_cookie(bytes: &[u8], display: &str, hostname: &[u8]) -> Option<Vec<u8>> {
+    // Xauthority 是二进制记录：大端 family，后接多个“大端 u16 长度 + 字节串”字段。
     fn field<'a>(bytes: &mut &'a [u8]) -> Option<&'a [u8]> {
         let count = u16::from_be_bytes(bytes.get(..2)?.try_into().ok()?) as usize;
         *bytes = bytes.get(2..)?;
@@ -100,11 +107,13 @@ fn auth_cookie(bytes: &[u8], display: &str, hostname: &[u8]) -> Option<Vec<u8>> 
         let number = field(&mut remaining)?;
         let name = field(&mut remaining)?;
         let data = field(&mut remaining)?;
+        // 只接受本地主机或通配 family，并匹配当前显示号，避免取到同文件中别的桌面凭据。
         if (family == 65535 || (family == 256 && address == hostname))
             && (number.is_empty() || number == display.as_bytes())
             && name == b"MIT-MAGIC-COOKIE-1"
             && data.len() == 16
         {
+            // 多条匹配记录的 cookie 冲突时不任选其一，连接身份不明确就拒绝。
             if cookie.as_deref().is_some_and(|old| old != data) {
                 return None;
             }
@@ -125,6 +134,7 @@ struct Desktop {
 impl Desktop {
     fn connect(config: &UiConfig, target: &Target) -> Result<Self, ReadError> {
         let pid = super::accessibility::find_process(config)?;
+        // 使用绑定微信自己的 DISPLAY/XAUTHORITY，而不是 SSH 或 daemon 进程的桌面环境。
         let environment = fs::read(format!("/proc/{pid}/environ")).map_err(unavailable)?;
         let value = |key: &[u8]| {
             environment
@@ -179,6 +189,8 @@ impl Desktop {
             },
             top: 0,
         };
+        // AT-SPI frame 和 X11 window 没有直接共享的引用，结合 PID、标题及几何匹配。
+        // 仅按标题搜索可能命中另一个微信窗口；匹配结果必须唯一。
         let windows = desktop.property32(root, "_NET_CLIENT_LIST")?;
         let mut matched = Vec::new();
         for window in windows.into_iter().take(128) {
@@ -211,6 +223,8 @@ impl Desktop {
         };
         desktop.window = *window;
         desktop.physical = *physical;
+        // Openbox 会在客户端窗口外再包一层装饰窗口；根窗口的堆叠顺序使用这层祖先，
+        // 但截图、几何和 PID 核对仍使用真正的客户端窗口。
         let mut top = desktop.window;
         for _ in 0..16 {
             let tree = desktop
@@ -304,6 +318,8 @@ impl Desktop {
             .iter()
             .position(|w| *w == self.top)
             .ok_or(ReadError::WindowChanged)?;
+        // QueryTree 的子窗口从底到顶排列，只检查位于目标上方且可见的 InputOutput 窗口。
+        // 这是保守的矩形遮挡检查，不尝试推断透明区域或复杂窗口形状。
         for window in &tree.children[index + 1..] {
             let attributes = self
                 .connection
@@ -324,6 +340,7 @@ impl Desktop {
 
 pub(super) fn focus(config: &UiConfig, target: &Target) -> Result<(), ReadError> {
     let desktop = Desktop::connect(config, target)?;
+    // 通过窗口管理器请求激活，随后观察活动窗口属性；请求成功不等于焦点已切换完成。
     let event = ClientMessageEvent::new(
         32,
         desktop.window,
@@ -372,6 +389,7 @@ pub(super) fn click(config: &UiConfig, target: &Target) -> Result<(), ReadError>
         .map_err(changed)?
         .reply()
         .map_err(changed)?;
+    // 不在已有按键/鼠标修饰状态下注入点击，避免意外变成组合键点击或拖动。
     if u16::from(pointer.mask) != 0 {
         return Err(ReadError::WindowChanged);
     }
@@ -389,16 +407,20 @@ pub(super) fn click(config: &UiConfig, target: &Target) -> Result<(), ReadError>
         .map_err(changed)?
         .check()
         .map_err(changed)?;
-    // Queue both edges before waiting for a reply, so a stalled reply cannot
-    // leave a press waiting for the client to submit its matching release.
+    // 先提交成对的按下和释放，再等待确认，避免按下请求的回复卡住后无法发出释放。
     let press =
         desktop
             .connection
             .xtest_fake_input(BUTTON_PRESS_EVENT, 1, 0, desktop.root, 0, 0, 0);
-    let release =
-        desktop
-            .connection
-            .xtest_fake_input(BUTTON_RELEASE_EVENT, 1, 0, desktop.root, 0, 0, 0);
+    let release = desktop.connection.xtest_fake_input(
+        BUTTON_RELEASE_EVENT,
+        1,
+        CLICK_HOLD_MS,
+        desktop.root,
+        0,
+        0,
+        0,
+    );
     let flushed = desktop.connection.flush();
     let outcome = press
         .map_err(|_| ReadError::ActionOutcomeUnknown)
@@ -406,18 +428,8 @@ pub(super) fn click(config: &UiConfig, target: &Target) -> Result<(), ReadError>
     let release = release
         .map_err(|_| ReadError::ActionOutcomeUnknown)
         .and_then(|cookie| cookie.check().map_err(|_| ReadError::ActionOutcomeUnknown));
-    let _ = desktop
-        .connection
-        .xtest_fake_input(
-            MOTION_NOTIFY_EVENT,
-            0,
-            0,
-            desktop.root,
-            pointer.root_x,
-            pointer.root_y,
-            0,
-        )
-        .and_then(|cookie| desktop.connection.flush().map(|_| cookie));
+    // 点击后留在目标位置，不立即回移鼠标。旧的“零延迟释放 + 回移”组合在实测中
+    // 曾弹出独立聊天窗口；不能据此断定微信内部究竟识别成双击还是拖动。
     if flushed.is_err() || outcome.is_err() || release.is_err() {
         return Err(ReadError::ActionOutcomeUnknown);
     }
@@ -431,6 +443,7 @@ pub(super) fn qr_png(config: &UiConfig, target: &Target) -> Result<Vec<u8>, Read
         return Err(ReadError::QrUnavailable);
     }
     desktop.unobscured(area)?;
+    // GetImage 的位置是客户端窗口内坐标；area 则是根窗口上的像素坐标，需先减去原点。
     let reply = desktop
         .connection
         .get_image(
@@ -492,6 +505,8 @@ fn map_bounds(frame: Rect, inner: Rect, physical: Rect) -> Result<Rect, ReadErro
     if !contains(frame, inner) || !physical.has_area() {
         return Err(ReadError::WindowChanged);
     }
+    // AT-SPI 给出的坐标可能经过 DPI 缩放，不能直接当作 X11 像素点击。
+    // 以当前客户端矩形反推缩放；异常比例或横纵比例明显不一致时拒绝换算。
     let sx = f64::from(physical.width) / f64::from(frame.width);
     let sy = f64::from(physical.height) / f64::from(frame.height);
     if !(0.5..=4.0).contains(&sx) || !(0.5..=4.0).contains(&sy) || (sx / sy - 1.0).abs() > 0.03 {
@@ -499,6 +514,7 @@ fn map_bounds(frame: Rect, inner: Rect, physical: Rect) -> Result<Rect, ReadErro
     }
     let x = physical.x + (f64::from(inner.x - frame.x) * sx).round() as i32;
     let y = physical.y + (f64::from(inner.y - frame.y) * sy).round() as i32;
+    // 分别换算左右、上下边界，再求宽高，避免位置与尺寸独立取整时越过窗口边缘。
     let right = physical.x
         + ((i64::from(inner.x) + i64::from(inner.width) - i64::from(frame.x)) as f64 * sx).round()
             as i32;
@@ -536,6 +552,7 @@ fn rgb_pixels(
     {
         return Err(ReadError::X11Unavailable);
     }
+    // X11 图像每行按 scanline_pad 位对齐；行尾填充不是像素，不能编码进 PNG。
     let stride = (width * usize::from(bpp)).div_ceil(usize::from(pad)) * usize::from(pad) / 8;
     if data.len() < stride * height {
         return Err(ReadError::X11Unavailable);
@@ -552,6 +569,8 @@ fn rgb_pixels(
             } else {
                 pixel.iter().fold(0u32, |v, b| (v << 8) | u32::from(*b))
             };
+            // TrueColor 不保证字节顺序就是 RGB，也不保证每通道正好 8 位；
+            // 先按服务器字节序还原像素值，再用 visual 的掩码提取并缩放各通道。
             for mask in masks {
                 let shift = mask.trailing_zeros();
                 let maximum = mask >> shift;

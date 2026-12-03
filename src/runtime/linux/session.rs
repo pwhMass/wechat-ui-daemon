@@ -27,6 +27,7 @@ struct OwnedChild {
     group: Pid,
 }
 
+// 仅登记本服务创建的资源；启动中途失败，也能按已登记的部分清理。
 #[derive(Default)]
 pub(super) struct Session {
     children: Vec<OwnedChild>,
@@ -86,11 +87,13 @@ impl Session {
         ] {
             environment.insert(key.into(), value.into());
         }
-        // Seed a cookie before the X server opens its authorization file.
-        // The server loads the cookie; xauth is updated with the chosen display below.
+        // Xvfb 启动时就会读取认证文件，但实际显示号要等 -displayfd 才能知道。
+        // 先用临时显示号写入同一 cookie，拿到实际显示号后再补上客户端可匹配的记录。
         self.authorize(&authority, ":0", &cookie, &environment, &user.dir)
             .await?;
         let mut xvfb = self.command("/usr/bin/Xvfb", &environment, &user.dir, "xvfb")?;
+        // -displayfd 让 Xvfb 自选空闲显示号；-noreset 避免暂时没有 X 客户端连接时
+        // 重置服务器、丢失认证状态，导致后续微信或自动化工具无法连接。
         xvfb.args([
             "-displayfd",
             "1",
@@ -124,6 +127,8 @@ impl Session {
         ])
         .stdout(Stdio::piped());
         let index = self.spawn("D-Bus", dbus)?;
+        // 这里直接管理 dbus-daemon，等价的会话地址需由我们读出并传给后续子进程，
+        // 不能期待 shell 或 dbus-run-session 自动修改当前 Rust 进程的环境。
         let address = self.read_line(index).await?;
         if !address.starts_with("unix:") || address.len() > 4096 {
             return Err(io::Error::other(
@@ -159,6 +164,7 @@ impl Session {
                     .join(format!("{log_name}.log")),
             )?;
         let mut command = Command::new(path);
+        // 清空调用方的桌面、D-Bus 等环境，只传入本会话的已知值，避免连接到别的桌面。
         command
             .env_clear()
             .envs(environment)
@@ -206,6 +212,8 @@ impl Session {
         let child = command
             .spawn()
             .map_err(|error| io::Error::new(error.kind(), format!("failed to launch {name}")))?;
+        // command() 的 process_group(0) 让子进程成为组长；按组清理而非只杀直接子进程，
+        // 才能一并处理仍留在该组中的辅助进程。
         let group = Pid::from_raw(child.id().unwrap() as i32);
         self.children.push(OwnedChild { name, child, group });
         Ok(self.children.len() - 1)
@@ -248,7 +256,7 @@ impl Session {
     }
 
     pub async fn shutdown(&mut self) {
-        // Stop WeChat first, while its display and bus remain available.
+        // 先让微信正常退出，此时显示和总线仍可用；随后按依赖的逆序回收其余进程组。
         if let Some(process) = self.children.last_mut()
             && process.name == "WeChat"
         {
@@ -274,6 +282,8 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        // Drop 不能 await，作为启动取消或意外退出的兜底，直接终止尚未清理的进程组。
+        // 正常停止走 shutdown()，会先给客户端退出和进程回收留出时间。
         for process in self.children.iter().rev() {
             let _ = killpg(process.group, Signal::SIGKILL);
         }

@@ -18,6 +18,8 @@ impl Config {
             listen: "127.0.0.1:18700".parse().expect("constant address"),
             locale: "zh_CN.UTF-8".into(),
         };
+        // 不采用“后一个键覆盖前一个”的规则，重复或未知配置直接拒绝，避免拼写错误
+        // 和合并配置时的覆盖悄悄改变运行用户、客户端路径或会话语言。
         let mut seen = HashSet::new();
         for line in contents.lines().map(str::trim) {
             if line.is_empty() || line.starts_with('#') {

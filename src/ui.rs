@@ -11,10 +11,22 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::{
     error::ReadError,
-    login::{self, LoginMethod, LoginResult, LoginState, LoginStatus, QrImage, Target},
-    model::UiSnapshot,
+    login::{self, LoginMethod, LoginResult, LoginState, LoginStatus, QrImage},
+    model::{CurrentMessages, Rect, UiSnapshot},
+    wechat::{self, ReadRequest},
 };
 
+// 一次识别得到的操作目标，同时保存控件矩形和所属窗口，用于后续重新定位、核对。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Target {
+    pub frame: Rect,
+    pub frame_name: String,
+    pub bounds: Rect,
+    pub name: String,
+}
+
+// UI 后端的连接信息，不负责启动微信。运行管理器会绑定 PID 和启动时间；
+// 仅有 PID 不足以识别进程，因为退出后的 PID 可能被系统复用。
 #[derive(Clone, Default)]
 pub struct UiConfig {
     pub pid: Option<u32>,
@@ -24,6 +36,7 @@ pub struct UiConfig {
 }
 
 impl UiConfig {
+    // 保留给库调用与诊断工具；正式 daemon 的连接信息由运行管理器提供。
     pub fn from_env() -> Result<Self, io::Error> {
         fn value(key: &str) -> Result<Option<String>, io::Error> {
             match env::var(key) {
@@ -64,6 +77,8 @@ impl UiConfig {
 #[cfg(target_os = "linux")]
 pub(crate) fn process_start_time(pid: u32) -> io::Result<u64> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))?;
+    // stat 的第 2 字段 comm 可含空格和括号，不能直接按空格切整行。
+    // 最后一个 ") " 之后从第 3 字段 state 开始，第 22 字段 starttime 的偏移为 19。
     stat.rsplit_once(") ")
         .and_then(|(_, fields)| fields.split_whitespace().nth(19))
         .and_then(|field| field.parse().ok())
@@ -77,6 +92,8 @@ enum Request {
     Status(Reply<LoginStatus>),
     Qr(Reply<QrImage>),
     Login(LoginMethod, Reply<LoginResult>),
+    // 切换会话与读取必须是同一条命令，避免别的请求在两步之间切走当前聊天。
+    Read(ReadRequest, Reply<CurrentMessages>),
 }
 
 impl Request {
@@ -86,6 +103,7 @@ impl Request {
             Self::Status(reply) => reply.is_closed(),
             Self::Qr(reply) => reply.is_closed(),
             Self::Login(_, reply) => reply.is_closed(),
+            Self::Read(_, reply) => reply.is_closed(),
         }
     }
 }
@@ -104,14 +122,15 @@ pub struct UiService {
 
 impl UiService {
     pub fn start(config: UiConfig) -> Self {
+        // 只克隆 sender，不创建新 worker；所有 HTTP 调用共享同一个串行执行者。
         let (sender, mut receiver) = mpsc::channel::<Request>(8);
         tokio::spawn(async move {
             while let Some(request) = receiver.recv().await {
                 if request.canceled() {
                     continue;
                 }
-                // Once an action starts, finish it even if the HTTP caller disconnects.
-                // Await blocking X11 work to completion before accepting another command.
+                // 尚未开始的已取消请求可以跳过；动作开始后，即使 HTTP 断开也要等它结束，
+                // 再取下一条命令，避免遗留点击与后续操作交叉。
                 match request {
                     Request::Snapshot(reply) => finish(reply, capture(&config).await),
                     Request::Status(reply) => finish(
@@ -124,6 +143,9 @@ impl UiService {
                     Request::Login(method, reply) => {
                         finish(reply, start_login(&config, method).await)
                     }
+                    Request::Read(request, reply) => {
+                        finish(reply, read_target(&config, request).await)
+                    }
                 }
             }
         });
@@ -131,6 +153,7 @@ impl UiService {
     }
     async fn dispatch<T>(&self, make: impl FnOnce(Reply<T>) -> Request) -> Result<T, ReadError> {
         let (reply, receiver) = oneshot::channel();
+        // 队列满时立即报告 Busy，避免 HTTP 调用在队列外无限堆积。
         self.sender
             .try_send(make(reply))
             .map_err(|error| match error {
@@ -150,6 +173,68 @@ impl UiService {
     }
     pub async fn start_login(&self, method: LoginMethod) -> Result<LoginResult, ReadError> {
         self.dispatch(|reply| Request::Login(method, reply)).await
+    }
+    pub async fn read_messages(&self, request: ReadRequest) -> Result<CurrentMessages, ReadError> {
+        request.validate()?;
+        self.dispatch(|reply| Request::Read(request, reply)).await
+    }
+}
+
+async fn read_target(
+    config: &UiConfig,
+    request: ReadRequest,
+) -> Result<CurrentMessages, ReadError> {
+    let snapshot = capture(config).await?;
+    let selected = wechat::navigation::select(&snapshot, &request.target)?;
+    // 已打开正确目标时直接读；再次点击既无必要，也可能影响客户端的手势判定。
+    match wechat::navigation::read_selected(&snapshot, &selected, request.limit) {
+        Ok(messages) => return Ok(messages),
+        Err(ReadError::NoCurrentConversation | ReadError::ConversationNotOpened) => {}
+        Err(error) => return Err(error),
+    }
+    let navigation_error = |error| match error {
+        ReadError::WindowChanged => ReadError::ConversationChanged,
+        ReadError::ActionOutcomeUnknown => ReadError::ConversationNotOpened,
+        other => other,
+    };
+    x_action(config, selected.control.clone(), XAction::Focus)
+        .await
+        .map_err(navigation_error)?;
+    let fresh = capture(config).await?;
+    let ready = wechat::navigation::select(&fresh, &request.target)?;
+    // 聚焦可能改变布局或让列表刷新，旧坐标不能直接继续使用。
+    // 允许预览内容更新，但标题、控件位置和窗口必须仍与最初选择一致。
+    if !selected.same_location(&ready) || snapshot.pid != fresh.pid {
+        return Err(ReadError::ConversationChanged);
+    }
+    x_action(config, ready.control.clone(), XAction::Click)
+        .await
+        .map_err(navigation_error)?;
+    let end = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        // 点击后只观察、不再点击。用同一个截止时间约束后续采集，避免每轮重置预算。
+        // 此时失败不代表点击未生效，所以报告结果未确认，交由调用方先检查界面。
+        let after = tokio::time::timeout_at(end, capture(config))
+            .await
+            .map_err(|_| ReadError::ConversationNotOpened)?
+            .map_err(|_| ReadError::ConversationNotOpened)?;
+        if after.pid != fresh.pid {
+            return Err(ReadError::ConversationChanged);
+        }
+        // 不能只相信新出现的标题；列表中的目标仍需唯一，且未移动或被替换。
+        let observed = wechat::navigation::select(&after, &request.target)?;
+        if !ready.same_location(&observed) {
+            return Err(ReadError::ConversationChanged);
+        }
+        match wechat::navigation::read_selected(&after, &observed, request.limit) {
+            Ok(messages) => return Ok(messages),
+            Err(ReadError::NoCurrentConversation | ReadError::ConversationNotOpened) => {}
+            Err(error) => return Err(error),
+        }
+        if tokio::time::Instant::now() >= end {
+            return Err(ReadError::ConversationNotOpened);
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
     }
 }
 
@@ -182,8 +267,8 @@ async fn x_action(
     #[cfg(target_os = "linux")]
     {
         let config = config.clone();
-        // Each X11 connection enforces its own I/O deadline. Do not detach this
-        // task on an outer timeout: a delayed click must never overlap a later job.
+        // X11 是阻塞 I/O，放到阻塞线程运行；每条连接自行限制 I/O 总时长。
+        // 不能用外层 timeout 丢弃 JoinHandle：阻塞任务不会因此停止，延迟点击仍可能发生。
         tokio::task::spawn_blocking(move || match action {
             XAction::Focus => x11::focus(&config, &target).map(|_| Vec::new()),
             XAction::Click => x11::click(&config, &target).map(|_| Vec::new()),
@@ -204,6 +289,7 @@ async fn read_qr(config: &UiConfig) -> Result<QrImage, ReadError> {
     let target = login::qr_target(&snapshot)?;
     let png = x_action(config, target.clone(), XAction::Qr).await?;
     let after = capture(config).await?;
+    // 截图期间页面可能已跳转或二维码控件已变，只有前后目标一致才返回图像。
     if after.pid != snapshot.pid || login::qr_target(&after)? != target {
         return Err(ReadError::WindowChanged);
     }
@@ -223,6 +309,7 @@ async fn start_login(config: &UiConfig, method: LoginMethod) -> Result<LoginResu
     };
     x_action(config, target.clone(), XAction::Focus).await?;
     let fresh = capture(config).await?;
+    // 聚焦后重新规划，使用新页面上的按钮位置；页面已自然前进时无需再点击。
     let Some((fresh_action, target)) = login::plan(&fresh, method)? else {
         return Ok(LoginResult {
             action: "none",
