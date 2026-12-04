@@ -230,14 +230,13 @@ pub(crate) fn region_stats(nodes: usize) {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn action(send: bool) {
-    Context::current().update(|s| {
-        if send {
-            s.send_click_attempted = true;
-        } else {
-            s.draft_write_attempted = true;
-        }
-    });
+pub(crate) fn send_click_attempted() {
+    Context::current().update(|s| s.send_click_attempted = true);
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn draft_write_attempted() {
+    Context::current().update(|s| s.draft_write_attempted = true);
 }
 
 pub(crate) async fn sleep(duration: Duration) {

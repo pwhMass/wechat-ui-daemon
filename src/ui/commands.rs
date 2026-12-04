@@ -110,7 +110,12 @@ async fn x_action(config: &Backend, target: Target, action: XAction) -> Result<V
                             x11::focus(&bound_config, &target).map(|_| Vec::new())
                         }
                         XAction::Click | XAction::SendClick => {
-                            x11::click(&bound_config, &target).map(|_| Vec::new())
+                            x11::click(&bound_config, &target, || {
+                                if matches!(action, XAction::SendClick) {
+                                    telemetry::send_click_attempted();
+                                }
+                            })
+                            .map(|_| Vec::new())
                         }
                         XAction::Qr => x11::qr_png(&bound_config, &target),
                     },

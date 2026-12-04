@@ -378,7 +378,11 @@ pub(super) fn focus(config: &UiConfig, target: &Target) -> Result<(), ReadError>
     Err(ReadError::WindowChanged)
 }
 
-pub(super) fn click(config: &UiConfig, target: &Target) -> Result<(), ReadError> {
+pub(super) fn click(
+    config: &UiConfig,
+    target: &Target,
+    before_press: impl FnOnce(),
+) -> Result<(), ReadError> {
     let desktop = Desktop::connect(config, target)?;
     let area = map_bounds(target.frame, target.bounds, desktop.physical)?;
     desktop.unobscured(area)?;
@@ -414,9 +418,7 @@ pub(super) fn click(config: &UiConfig, target: &Target) -> Result<(), ReadError>
         .check()
         .map_err(changed)?;
     // 先提交成对的按下和释放，再等待确认，避免按下请求的回复卡住后无法发出释放。
-    if ["发送", "Send"].contains(&target.name.as_str()) {
-        telemetry::action(true);
-    }
+    before_press();
     let press =
         desktop
             .connection

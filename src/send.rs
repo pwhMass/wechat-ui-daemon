@@ -8,7 +8,7 @@ pub(crate) mod regions;
 use crate::{
     draft,
     error::ReadError,
-    model::{Rect, UiSnapshot},
+    model::{Rect, UiNode, UiSnapshot},
     ui::Target,
     wechat::ConversationTarget,
 };
@@ -53,6 +53,20 @@ impl SendPlan {
     }
 }
 
+pub(crate) fn is_button_candidate(
+    snapshot: &UiSnapshot,
+    node: &UiNode,
+    frame: usize,
+    editor_bounds: Rect,
+) -> bool {
+    node.role == "button"
+        && ["发送", "Send"].contains(&node.name.as_str())
+        && snapshot.is_visible(node)
+        && snapshot.frame_of(node) == Some(frame)
+        // 排除聊天正文里可能出现的同名按钮。
+        && node.bounds.is_some_and(|bounds| bounds.y >= editor_bounds.y)
+}
+
 pub(crate) fn plan(
     snapshot: &UiSnapshot,
     requested: &ConversationTarget,
@@ -73,12 +87,7 @@ pub(crate) fn plan(
         .nodes
         .iter()
         .filter(|n| {
-            n.role == "button"
-            && ["发送", "Send"].contains(&n.name.as_str())
-            && !n.name_truncated && n.state.enabled && snapshot.is_visible(n)
-            && snapshot.frame_of(n) == Some(frame.id)
-            // 发送按钮在聊天输入区域的下方；消息正文中同名按钮不能成为发送动作目标。
-            && n.bounds.is_some_and(|b| b.y >= area.y)
+            !n.name_truncated && n.state.enabled && is_button_candidate(snapshot, n, frame.id, area)
         })
         .collect();
     let button = match buttons.as_slice() {

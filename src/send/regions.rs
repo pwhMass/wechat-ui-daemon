@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! 保存点击前需要重新核对的窗口、输入框和按钮定位。
+use super::is_button_candidate;
 use crate::{error::ReadError, model::UiSnapshot, wechat};
 
 pub(crate) struct Regions {
@@ -27,13 +28,7 @@ impl Regions {
         let buttons: Vec<_> = snapshot
             .nodes
             .iter()
-            .filter(|n| {
-                n.role == "button"
-                    && ["发送", "Send"].contains(&n.name.as_str())
-                    && snapshot.is_visible(n)
-                    && snapshot.frame_of(n) == Some(frame)
-                    && n.bounds.is_some_and(|b| b.y >= area.y)
-            })
+            .filter(|n| is_button_candidate(snapshot, n, frame, area))
             .map(|n| n.id)
             .collect();
         Ok(Self {
