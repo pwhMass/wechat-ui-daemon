@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::{
     draft::{self, DraftRequest, DraftResult},
@@ -278,9 +278,13 @@ impl UiService {
                             Request::Read(request, reply) => {
                                 finish(reply, read_target(&config, request).await, completion)
                             }
-                            Request::Draft(request, reply) => {
-                                finish(reply, prepare_draft(&config, request).await, completion)
-                            }
+                            Request::Draft(request, reply) => finish(
+                                reply,
+                                prepare_draft(&config, request)
+                                    .await
+                                    .map(|draft| draft.result),
+                                completion,
+                            ),
                             Request::Send(request, reply) => {
                                 finish(reply, send_message(&config, request).await, completion)
                             }
@@ -422,7 +426,15 @@ async fn open_target(
     .await
 }
 
-async fn prepare_draft(config: &Backend, request: DraftRequest) -> Result<DraftResult, ReadError> {
+struct PreparedDraft {
+    result: DraftResult,
+    editor: draft::Editor,
+}
+
+async fn prepare_draft(
+    config: &Backend,
+    request: DraftRequest,
+) -> Result<PreparedDraft, ReadError> {
     telemetry::measure("prepare_draft", async {
         #[cfg(target_os = "linux")]
         if config.reuse_index {
@@ -451,7 +463,10 @@ async fn prepare_draft(config: &Backend, request: DraftRequest) -> Result<DraftR
                 && after.pid == expected.pid
                 && let Ok(result) = draft::verify(&after, &request.target, &request.text)
             {
-                return Ok(result);
+                return Ok(PreparedDraft {
+                    result,
+                    editor: expected,
+                });
             }
             if tokio::time::Instant::now() >= end {
                 return Err(ReadError::DraftOutcomeUnknown);
@@ -466,44 +481,56 @@ async fn prepare_draft(config: &Backend, request: DraftRequest) -> Result<DraftR
 async fn prepare_draft_indexed(
     config: &Backend,
     request: DraftRequest,
-) -> Result<DraftResult, ReadError> {
+) -> Result<PreparedDraft, ReadError> {
+    let (mut access, _) = write_draft_indexed(config, &request.target, &request.text).await?;
+    let result = verify_draft_indexed(&mut access, &request.target, &request.text).await?;
+    Ok(PreparedDraft {
+        result,
+        editor: access.into_editor(),
+    })
+}
+
+#[cfg(target_os = "linux")]
+async fn write_draft_indexed(
+    config: &Backend,
+    target: &ConversationTarget,
+    text: &str,
+) -> Result<(accessibility::DraftAccess, bool), ReadError> {
     let access = tokio::time::timeout(Duration::from_secs(15), async {
-        config
-            .session
-            .lock()
-            .await
-            .draft_target(&request.target)
-            .await
+        config.session.lock().await.draft_target(target).await
     })
     .await
     .map_err(|_| ReadError::CaptureTimedOut)??;
-    let mut access = match access {
+    let access = match access {
         Some(access) => access,
         None => {
-            open_target(config, &request.target).await?;
+            open_target(config, target).await?;
             tokio::time::timeout(Duration::from_secs(15), async {
-                config
-                    .session
-                    .lock()
-                    .await
-                    .draft_target(&request.target)
-                    .await
+                config.session.lock().await.draft_target(target).await
             })
             .await
             .map_err(|_| ReadError::CaptureTimedOut)??
             .ok_or(ReadError::DraftEditorUnavailable)?
         }
     };
-    config.session.lock().await.draft_will_write();
-    match access.write(&request.text).await {
-        Ok(()) | Err(ReadError::DraftOutcomeUnknown) => {}
+    config.session.lock().await.invalidate_messages();
+    let acknowledged = match access.write(text).await {
+        Ok(()) => true,
+        Err(ReadError::DraftOutcomeUnknown) => false,
         Err(error) => return Err(error),
-    }
+    };
+    Ok((access, acknowledged))
+}
+
+#[cfg(target_os = "linux")]
+async fn verify_draft_indexed(
+    access: &mut accessibility::DraftAccess,
+    target: &ConversationTarget,
+    text: &str,
+) -> Result<DraftResult, ReadError> {
     let end = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
-        if let Ok(Ok(result)) =
-            tokio::time::timeout_at(end, access.verify(&request.target, &request.text)).await
-        {
+        if let Ok(Ok(result)) = tokio::time::timeout_at(end, access.verify(target, text)).await {
             return Ok(result);
         }
         if tokio::time::Instant::now() >= end {
@@ -554,65 +581,140 @@ async fn read_capture(config: &Backend) -> Result<UiSnapshot, ReadError> {
     .await
 }
 
+async fn prepare_send_draft(
+    config: &Backend,
+    request: &SendRequest,
+) -> Result<draft::Editor, ReadError> {
+    #[cfg(target_os = "linux")]
+    if config.reuse_index {
+        return telemetry::measure("prepare_draft", async {
+            let (mut access, acknowledged) =
+                write_draft_indexed(config, &request.target, &request.text).await?;
+            // 正常写入后，聚焦后的发送计划会核对正文。写入结果不明时，先只读等待，绝不重写。
+            if !acknowledged {
+                verify_draft_indexed(&mut access, &request.target, &request.text).await?;
+            }
+            Ok(access.into_editor())
+        })
+        .await;
+    }
+    let prepared = prepare_draft(
+        config,
+        DraftRequest {
+            target: request.target.clone(),
+            text: request.text.clone(),
+        },
+    )
+    .await?;
+    Ok(prepared.editor)
+}
+
 async fn send_message(config: &Backend, request: SendRequest) -> Result<SendResult, ReadError> {
     telemetry::measure("send_message", async {
         // 在当前 worker 内直接复用流程，不能重新排队等待自己的草稿任务，否则会死锁或交错。
-        prepare_draft(
-            config,
-            DraftRequest {
-                target: request.target.clone(),
-                text: request.text.clone(),
-            },
-        )
-        .await?;
-        let mut observation = SendObservation::default();
-        let before = send_capture(config, &mut observation, true).await?;
-        let planned = send::plan(&before, &request.target, &request.text)?;
-        x_action(config, planned.button.clone(), XAction::Focus)
-            .await
-            .map_err(|_| ReadError::SendControlUnavailable)?;
-        let fresh = send_capture(config, &mut observation, true).await?;
-        let baseline = send::plan(&fresh, &request.target, &request.text)?;
-        if !planned.same_control(&baseline) {
+        let prepared = prepare_send_draft(config, &request).await?;
+        let mut observation = focus_draft_window(config, &prepared).await?;
+        let (planned, regional) = capture_send_plan(config, &mut observation, &request).await?;
+        if !planned.matches_draft_window(&prepared) {
+            #[cfg(target_os = "linux")]
+            config.session.lock().await.invalidate();
             return Err(ReadError::SendControlUnavailable);
         }
+        #[cfg(target_os = "linux")]
+        let editor = match bind_send_editor(config, &observation, &planned.editor, regional).await {
+            Ok(editor) => editor,
+            Err(error) => {
+                config.session.lock().await.invalidate();
+                return Err(error);
+            }
+        };
+        #[cfg(not(target_os = "linux"))]
+        let _ = regional;
+
+        // 点击前订阅。每次读取前标记已知通知，读取期间收到的通知仍可立即唤醒下一轮。
+        #[cfg(target_os = "linux")]
+        let mut updates = config.session.lock().await.send_updates();
+        #[cfg(not(target_os = "linux"))]
+        let mut updates: Option<watch::Receiver<()>> = None;
 
         // 从这里开始只允许一次发送点击；响应丢失也不能重发，后续只读观察。
-        match x_action(config, baseline.button.clone(), XAction::Click).await {
+        match x_action(config, planned.button, XAction::SendClick).await {
             Ok(_) | Err(ReadError::ActionOutcomeUnknown) => {}
             Err(ReadError::WindowChanged) => return Err(ReadError::SendControlUnavailable),
             Err(error) => return Err(error),
         }
         let end = tokio::time::Instant::now() + Duration::from_secs(8);
         loop {
-            let snapshot =
-                tokio::time::timeout_at(end, send_capture(config, &mut observation, false)).await;
-            if let Ok(Ok(after)) = snapshot
-                && let Ok(candidate) =
-                    send::candidate(&after, &request.target, &request.text, &baseline)
-                && outgoing_visual(config, candidate.clone())
-                    .await
-                    .unwrap_or(false)
-            {
-                // 状态图标和输入区可能仍在变化，要求两次结构和局部图像核对一致。
-                telemetry::sleep(Duration::from_millis(250)).await;
-                if let Ok(Ok(stable)) =
-                    tokio::time::timeout_at(end, send_capture(config, &mut observation, false))
-                        .await
-                    && send::candidate(&stable, &request.target, &request.text, &baseline)
-                        .is_ok_and(|next| next == candidate)
-                    && outgoing_visual(config, candidate).await.unwrap_or(false)
-                {
-                    return Ok(send::result(&stable, &baseline, &request.text));
+            let sampled_at = tokio::time::Instant::now();
+            if let Some(receiver) = &mut updates {
+                receiver.borrow_and_update();
+            }
+            #[cfg(target_os = "linux")]
+            let observed = tokio::time::timeout_at(end, editor.cleared_at()).await;
+            #[cfg(not(target_os = "linux"))]
+            let observed: Result<
+                Result<Option<u64>, ReadError>,
+                tokio::time::error::Elapsed,
+            > = Ok(Err(ReadError::UnsupportedPlatform));
+            match observed {
+                Ok(Ok(Some(at))) => {
+                    return Ok(send::accepted(
+                        planned.editor.control.name,
+                        &request.text,
+                        at,
+                    ));
                 }
+                Ok(Err(
+                    ReadError::ConversationChanged
+                    | ReadError::ProcessNotFound
+                    | ReadError::SendOutcomeUnknown,
+                ))
+                | Err(_) => break,
+                _ => {}
             }
             if tokio::time::Instant::now() >= end {
-                return Err(ReadError::SendOutcomeUnknown);
+                break;
             }
-            telemetry::sleep(Duration::from_millis(150)).await;
+            wait_for_send_update(&mut updates, sampled_at, end).await;
         }
+        #[cfg(target_os = "linux")]
+        config.session.lock().await.invalidate();
+        Err(ReadError::SendOutcomeUnknown)
     })
     .await
+}
+
+async fn wait_for_send_update(
+    updates: &mut Option<watch::Receiver<()>>,
+    sampled_at: tokio::time::Instant,
+    end: tokio::time::Instant,
+) -> bool {
+    let started = tokio::time::Instant::now();
+    let retry_at = (started + Duration::from_millis(150)).min(end);
+    let mut by_event = false;
+    if let Some(receiver) = updates {
+        match tokio::time::timeout_at(retry_at, receiver.changed()).await {
+            Ok(Ok(())) => {
+                by_event = true;
+                // 合并短时间内的文本删除通知，避免重复读取输入框。
+                let earliest = (sampled_at + Duration::from_millis(10)).min(retry_at);
+                tokio::time::sleep_until(earliest).await;
+            }
+            Ok(Err(_)) => {
+                *updates = None;
+                tokio::time::sleep_until(retry_at).await;
+            }
+            Err(_) => {}
+        }
+    } else {
+        tokio::time::sleep_until(retry_at).await;
+    }
+    Context::current().stage(
+        "send_confirmation_wait",
+        if by_event { "event" } else { "timer" },
+        started.elapsed().as_secs_f64() * 1000.0,
+    );
+    by_event
 }
 
 #[derive(Default)]
@@ -621,10 +723,66 @@ struct SendObservation {
     access: Option<accessibility::SendAccess>,
 }
 
+async fn focus_draft_window(
+    config: &Backend,
+    editor: &draft::Editor,
+) -> Result<SendObservation, ReadError> {
+    // 聚焦前不采集控件。发送聚焦后仍须用现有定位实时核对输入框与发送按钮。
+    let observation = SendObservation {
+        #[cfg(target_os = "linux")]
+        access: if config.reuse_index {
+            config.session.lock().await.current_send_access().ok()
+        } else {
+            None
+        },
+    };
+    let mut window = editor.control.clone();
+    window.bounds = window.frame;
+    x_action(config, window, XAction::SendFocus)
+        .await
+        .map_err(|_| ReadError::SendControlUnavailable)?;
+    Ok(observation)
+}
+
+async fn capture_send_plan(
+    config: &Backend,
+    observation: &mut SendObservation,
+    request: &SendRequest,
+) -> Result<(send::SendPlan, bool), ReadError> {
+    let fresh = send_capture(config, observation, request.text.encode_utf16().count()).await?;
+    let regional = fresh.observation.is_none();
+    match send::plan(&fresh, &request.target, &request.text) {
+        #[cfg(target_os = "linux")]
+        Err(_) if config.reuse_index && regional => {
+            // 定位快照中的父链可能已失效。仅在点击前用完整采集重新核对。
+            let full = full_send_capture(config, observation).await?;
+            Ok((send::plan(&full, &request.target, &request.text)?, false))
+        }
+        result => Ok((result?, regional)),
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn bind_send_editor(
+    config: &Backend,
+    observation: &SendObservation,
+    editor: &draft::Editor,
+    regional: bool,
+) -> Result<accessibility::SendEditor, ReadError> {
+    if regional {
+        return observation
+            .access
+            .as_ref()
+            .ok_or(ReadError::SendControlUnavailable)?
+            .send_editor(editor);
+    }
+    config.session.lock().await.current_send_editor(editor)
+}
+
 async fn send_capture(
     config: &Backend,
     observation: &mut SendObservation,
-    planning: bool,
+    expected_count: usize,
 ) -> Result<UiSnapshot, ReadError> {
     #[cfg(target_os = "linux")]
     if config.reuse_index {
@@ -636,84 +794,97 @@ async fn send_capture(
                 .access
                 .as_ref()
                 .unwrap()
-                .snapshot(planning)
+                .snapshot(expected_count)
                 .await
         })
         .await
         .unwrap_or(Err(ReadError::CaptureTimedOut));
-        if let Ok(snapshot) = observed {
-            return Ok(snapshot);
+        match observed {
+            Ok(snapshot) => return Ok(snapshot),
+            Err(ReadError::DraftOutcomeUnknown) => return Err(ReadError::DraftOutcomeUnknown),
+            Err(_) => {}
         }
         // 回退只读完整采集，绝不重试草稿写入或点击。
-        observation.access = None;
-        let full = capture(config).await?;
-        observation.access = config.session.lock().await.current_send_access().ok();
-        return Ok(full);
+        return full_send_capture(config, observation).await;
     }
-    let _ = (observation, planning);
+    let _ = (observation, expected_count);
     capture(config).await
 }
 
-async fn outgoing_visual(config: &Backend, target: Target) -> Result<bool, ReadError> {
-    #[cfg(target_os = "linux")]
-    {
-        let config = config.session.lock().await.bound_config();
-        let context = Context::current();
-        let queued = Instant::now();
-        tokio::task::spawn_blocking(move || {
-            context.sync_scope(|| {
-                context.queue("blocking_started", queued.elapsed().as_secs_f64() * 1000.0);
-                telemetry::measure_sync("outgoing_visual", || x11::outgoing(&config, &target))
-            })
-        })
-        .await
-        .map_err(|_| ReadError::SendOutcomeUnknown)?
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (config, target);
-        Err(ReadError::UnsupportedPlatform)
-    }
+#[cfg(target_os = "linux")]
+async fn full_send_capture(
+    config: &Backend,
+    observation: &mut SendObservation,
+) -> Result<UiSnapshot, ReadError> {
+    observation.access = None;
+    let full = capture(config).await?;
+    observation.access = config.session.lock().await.current_send_access().ok();
+    Ok(full)
 }
 
 #[derive(Clone, Copy)]
 enum XAction {
     Focus,
     Click,
+    SendFocus,
+    SendClick,
     Qr,
+}
+
+#[cfg(target_os = "linux")]
+impl XAction {
+    fn keeps_write_index(self) -> bool {
+        matches!(self, Self::SendFocus | Self::SendClick)
+    }
+
+    fn invalidate_before(self, session: &mut accessibility::Session) {
+        if self.keeps_write_index() {
+            session.invalidate_messages();
+        } else {
+            session.invalidate();
+        }
+    }
 }
 
 async fn x_action(config: &Backend, target: Target, action: XAction) -> Result<Vec<u8>, ReadError> {
     #[cfg(target_os = "linux")]
     {
-        let config = {
+        let bound_config = {
             let mut session = config.session.lock().await;
-            session.invalidate();
+            action.invalidate_before(&mut session);
             session.bound_config()
         };
         // X11 是阻塞 I/O，放到阻塞线程运行；每条连接自行限制 I/O 总时长。
         // 不能用外层 timeout 丢弃 JoinHandle：阻塞任务不会因此停止，延迟点击仍可能发生。
         let context = Context::current();
         let queued = Instant::now();
-        tokio::task::spawn_blocking(move || {
+        let result = tokio::task::spawn_blocking(move || {
             context.sync_scope(|| {
                 context.queue("blocking_started", queued.elapsed().as_secs_f64() * 1000.0);
                 telemetry::measure_sync(
                     match action {
-                        XAction::Focus => "x11_focus",
-                        XAction::Click => "x11_click",
+                        XAction::Focus | XAction::SendFocus => "x11_focus",
+                        XAction::Click | XAction::SendClick => "x11_click",
                         XAction::Qr => "qr_pixels",
                     },
                     || match action {
-                        XAction::Focus => x11::focus(&config, &target).map(|_| Vec::new()),
-                        XAction::Click => x11::click(&config, &target).map(|_| Vec::new()),
-                        XAction::Qr => x11::qr_png(&config, &target),
+                        XAction::Focus | XAction::SendFocus => {
+                            x11::focus(&bound_config, &target).map(|_| Vec::new())
+                        }
+                        XAction::Click | XAction::SendClick => {
+                            x11::click(&bound_config, &target).map(|_| Vec::new())
+                        }
+                        XAction::Qr => x11::qr_png(&bound_config, &target),
                     },
                 )
             })
         })
         .await
-        .map_err(|_| ReadError::ActionOutcomeUnknown)?
+        .unwrap_or(Err(ReadError::ActionOutcomeUnknown));
+        if action.keeps_write_index() && result.is_err() {
+            config.session.lock().await.invalidate();
+        }
+        result
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -787,6 +958,34 @@ async fn start_login(config: &Backend, method: LoginMethod) -> Result<LoginResul
         }
     })
     .await
+}
+
+#[cfg(test)]
+mod send_wait_tests {
+    use super::*;
+    use tokio::time::Instant;
+
+    #[tokio::test]
+    async fn notification_during_observation_wakes_the_next_read_once() {
+        let (sender, mut receiver) = watch::channel(());
+        receiver.borrow_and_update();
+        sender.send_replace(());
+        sender.send_replace(());
+        let mut updates = Some(receiver);
+        let now = Instant::now();
+        assert!(wait_for_send_update(&mut updates, now, now + Duration::from_secs(1)).await);
+        assert!(!updates.as_mut().unwrap().has_changed().unwrap());
+    }
+
+    #[tokio::test]
+    async fn closed_channel_returns_to_the_timer() {
+        let (sender, receiver) = watch::channel(());
+        drop(sender);
+        let mut updates = Some(receiver);
+        let now = Instant::now();
+        assert!(!wait_for_send_update(&mut updates, now, now + Duration::from_millis(1)).await);
+        assert!(updates.is_none());
+    }
 }
 
 #[cfg(test)]
@@ -869,19 +1068,34 @@ mod queue_tests {
 #[cfg(all(test, target_os = "linux"))]
 mod send_region_tests {
     use super::*;
-    use serde_json::json;
     const DRAFT: &str = "发送区域验证草稿🙂";
 
-    async fn probe(
-        config: &Backend,
-        observation: &mut SendObservation,
-        planning: bool,
+    async fn probe_editor(
+        editor: &accessibility::SendEditor,
         label: &'static str,
-    ) -> UiSnapshot {
+    ) -> Result<Option<u64>, ReadError> {
+        let context = Context::current();
+        let start = Instant::now();
+        let result = context.scope(editor.cleared_at()).await;
+        context.complete(
+            label,
+            result.as_ref().err().map_or("ok", |e| e.code()),
+            0.0,
+            start.elapsed().as_secs_f64() * 1000.0,
+            true,
+        );
+        result
+    }
+
+    async fn probe_draft_lookup(
+        config: &Backend,
+        target: &ConversationTarget,
+        label: &'static str,
+    ) {
         let context = Context::current();
         let start = Instant::now();
         let result = context
-            .scope(send_capture(config, observation, planning))
+            .scope(async { config.session.lock().await.draft_target(target).await })
             .await;
         context.complete(
             label,
@@ -890,52 +1104,11 @@ mod send_region_tests {
             start.elapsed().as_secs_f64() * 1000.0,
             true,
         );
-        let snapshot = result.unwrap();
-        println!(
-            "SEND_REGION_CASE {}",
-            json!({"case":label,"elapsed_ms":start.elapsed().as_secs_f64()*1000.0,
-            "mode":if snapshot.observation.is_some(){"full_fallback"}else{"regions"}})
-        );
-        snapshot
-    }
-    async fn control(config: &Backend, label: &'static str) -> UiSnapshot {
-        let context = Context::current();
-        let start = Instant::now();
-        let result = context.scope(capture(config)).await;
-        context.complete(
-            label,
-            result.as_ref().err().map_or("ok", |e| e.code()),
-            0.0,
-            start.elapsed().as_secs_f64() * 1000.0,
-            true,
-        );
-        result.unwrap()
-    }
-    fn compare(regional: &UiSnapshot, full: &UiSnapshot) {
-        let a = wechat::read_current(regional, 100).unwrap();
-        let b = wechat::read_current(full, 100).unwrap();
-        assert!(a.chat == b.chat, "chat mismatch; titles omitted");
-        assert!(
-            a.items
-                .iter()
-                .map(|i| (&i.text, i.text_truncated, i.bounds))
-                .collect::<Vec<_>>()
-                == b.items
-                    .iter()
-                    .map(|i| (&i.text, i.text_truncated, i.bounds))
-                    .collect::<Vec<_>>(),
-            "message mismatch; contents omitted"
-        );
-        let ea = wechat::current_conversation(regional).unwrap().editor;
-        let eb = wechat::current_conversation(full).unwrap().editor;
-        assert!(
-            ea.text == eb.text && ea.text_truncated == eb.text_truncated && ea.bounds == eb.bounds,
-            "editor mismatch; contents omitted"
-        );
+        assert!(result.unwrap().is_some());
     }
 
     #[tokio::test]
-    #[ignore = "manual draft-only send-region acceptance; NEVER clicks send"]
+    #[ignore = "manual draft-only send-control acceptance; NEVER clicks send"]
     async fn live_regions_without_sending() {
         tracing_subscriber::fmt()
             .json()
@@ -943,102 +1116,101 @@ mod send_region_tests {
             .try_init()
             .unwrap();
         let config = Backend::new(UiConfig::from_env().unwrap(), true);
-        let target = ConversationTarget::FileTransfer {};
+        let request = SendRequest {
+            target: ConversationTarget::FileTransfer {},
+            text: DRAFT.into(),
+        };
         let initial = capture(&config).await.unwrap();
-        assert!(wechat::read_current(&initial, 100).unwrap().chat == "文件传输助手");
-        draft::prepare(&initial, &target).unwrap();
+        let initial_editor = draft::prepare(&initial, &request.target).unwrap();
+        assert!(initial_editor.control.name == "文件传输助手");
+        let editor = config
+            .session
+            .lock()
+            .await
+            .current_send_editor(&initial_editor)
+            .unwrap();
+        assert!(
+            probe_editor(&editor, "probe_empty_editor")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        let prepared = prepare_send_draft(&config, &request).await.unwrap();
+        let mut observation = focus_draft_window(&config, &prepared).await.unwrap();
         let context = Context::current();
         let start = Instant::now();
-        let prepared = context
-            .scope(prepare_draft(
-                &config,
-                DraftRequest {
-                    target: target.clone(),
-                    text: DRAFT.into(),
-                },
-            ))
+        let result = context
+            .scope(capture_send_plan(&config, &mut observation, &request))
             .await;
         context.complete(
-            "probe_prepare_draft",
-            prepared.as_ref().err().map_or("ok", |e| e.code()),
+            "probe_after_focus",
+            result.as_ref().err().map_or("ok", |e| e.code()),
             0.0,
             start.elapsed().as_secs_f64() * 1000.0,
             true,
         );
-        prepared.unwrap();
-        let mut observation = SendObservation::default();
-        let first = probe(&config, &mut observation, true, "probe_before_focus").await;
-        assert!(first.observation.is_none(), "expected regional path");
-        let planned = send::plan(&first, &target, DRAFT).unwrap();
-        compare(&first, &control(&config, "full_control_before_focus").await);
-        // 只聚焦，不执行 XAction::Click。其余检查与真实发送共用 send_capture。
-        x_action(&config, planned.button.clone(), XAction::Focus)
+        let (planned, regional) = result.unwrap();
+        assert!(regional && planned.matches_draft_window(&prepared));
+        let editor = bind_send_editor(&config, &observation, &planned.editor, regional)
             .await
             .unwrap();
-        let fresh = probe(&config, &mut observation, true, "probe_after_focus").await;
         assert!(
-            fresh.observation.is_none(),
-            "expected regional path after focus"
+            probe_editor(&editor, "probe_pending_editor")
+                .await
+                .unwrap()
+                .is_none()
         );
-        let baseline = send::plan(&fresh, &target, DRAFT).unwrap();
-        assert!(planned.same_control(&baseline));
-        compare(&fresh, &control(&config, "full_control_after_focus").await);
-        for label in ["probe_observation_one", "probe_observation_two"] {
-            let snapshot = probe(&config, &mut observation, false, label).await;
-            assert!(
-                snapshot.observation.is_none(),
-                "expected regional observation"
-            );
-            assert!(
-                send::candidate(&snapshot, &target, DRAFT, &baseline).is_err(),
-                "unsent draft must never be confirmed as sent"
-            );
-            compare(
-                &snapshot,
-                &control(
-                    &config,
-                    if label == "probe_observation_one" {
-                        "full_control_observation_one"
-                    } else {
-                        "full_control_observation_two"
-                    },
-                )
-                .await,
-            );
-        }
-        tokio::time::sleep(Duration::from_millis(5100)).await;
-        let expired = probe(&config, &mut observation, true, "probe_expired").await;
+        // 测试发送点击的缓存策略，不实际调用 X11 点击。
+        XAction::SendClick.invalidate_before(&mut *config.session.lock().await);
+        probe_draft_lookup(&config, &request.target, "probe_retained_draft_lookup").await;
+        let full = capture(&config).await.unwrap();
+        let control = send::plan(&full, &request.target, &request.text).unwrap();
+        assert!(planned.button == control.button && control.matches_draft_window(&prepared));
+        let full_editor = bind_send_editor(&config, &observation, &control.editor, false)
+            .await
+            .unwrap();
         assert!(
-            expired
-                .observation
-                .as_ref()
-                .is_some_and(|o| o.mode == "full_capture")
+            probe_editor(&full_editor, "probe_full_editor")
+                .await
+                .unwrap()
+                .is_none()
         );
-        let system = ConversationTarget::Name {
-            name: "微信团队".into(),
-        };
+
+        x_action(&config, planned.button, XAction::Focus)
+            .await
+            .unwrap();
+        probe_draft_lookup(&config, &request.target, "probe_invalidated_draft_lookup").await;
+
+        let mut updates = config.session.lock().await.send_updates();
+        assert!(updates.is_some(), "expected a live AT-SPI subscription");
+        let before_switch = tokio::time::Instant::now();
         read_target(
             &config,
             ReadRequest {
-                target: system,
+                target: ConversationTarget::Name {
+                    name: "微信团队".into(),
+                },
                 limit: 100,
             },
         )
         .await
         .unwrap();
-        let switched = probe(&config, &mut observation, false, "probe_changed_chat").await;
         assert!(
-            switched.observation.is_some(),
-            "changed chat must rediscover"
+            wait_for_send_update(
+                &mut updates,
+                before_switch,
+                tokio::time::Instant::now() + Duration::from_secs(1)
+            )
+            .await
         );
-        assert!(
-            send::plan(&switched, &target, DRAFT).is_err(),
-            "foreign chat must not produce a send plan"
-        );
+        assert!(matches!(
+            probe_editor(&editor, "probe_changed_chat").await,
+            Err(ReadError::ConversationChanged)
+        ));
         read_target(
             &config,
             ReadRequest {
-                target: target.clone(),
+                target: request.target,
                 limit: 100,
             },
         )
@@ -1054,8 +1226,7 @@ mod send_region_tests {
         );
         config.session.lock().await.shutdown().await;
         println!(
-            "SEND_REGION_RESULT {}",
-            json!({"passed":true,"send_clicks":0,"draft_set_calls":1,"history_unchanged":true,"regional_samples":4})
+            "SEND_REGION_RESULT {{\"passed\":true,\"send_clicks\":0,\"history_unchanged\":true}}"
         );
     }
 }

@@ -1,16 +1,20 @@
 // SPDX-License-Identifier: MIT
 use crate::{
+    draft::Editor,
     error::ReadError,
-    model::UiSnapshot,
-    send::regions::{self, Regions},
+    model::{UiNode, UiSnapshot},
+    send::regions::Regions,
     telemetry,
     ui::{UiConfig, invalidation::Invalidation},
 };
-use atspi::zbus::fdo::DBusProxy;
-use std::{collections::HashMap, sync::Arc, time::Instant};
+use atspi::{
+    ObjectRefOwned,
+    zbus::{Connection, fdo::DBusProxy},
+};
+use std::{sync::Arc, time::Instant};
 
 /// 发送命令持有的组件定位。聚焦/点击会使 Session 的数据缓存失效，但不会丢弃本命令
-/// 的只读句柄。每轮都重新读取列表子项；引用不代表聊天或消息身份。
+/// 的只读句柄。这里只核对点击前需要的窗口、输入框及发送按钮。
 pub(in crate::ui) struct SendAccess {
     seed: super::super::Captured,
     regions: Regions,
@@ -34,13 +38,25 @@ impl SendAccess {
             invalidation,
         })
     }
-    pub(in crate::ui) async fn snapshot(&self, planning: bool) -> Result<UiSnapshot, ReadError> {
-        telemetry::measure("send_region_snapshot", async {
-            let started = Instant::now();
-            if self.built.elapsed() >= super::MAX_STRUCTURE_AGE
-                || !self.invalidation.healthy()
-                || self.seed.bus.is_closed()
-            {
+    pub(in crate::ui) fn send_editor(&self, editor: &Editor) -> Result<SendEditor, ReadError> {
+        if editor.node_id != self.regions.editor {
+            return Err(ReadError::SendControlUnavailable);
+        }
+        SendEditor::new(&self.seed, &self.config, editor)
+    }
+
+    fn index_usable(&self) -> bool {
+        self.built.elapsed() < super::MAX_STRUCTURE_AGE
+            && self.invalidation.healthy()
+            && !self.seed.bus.is_closed()
+    }
+
+    pub(in crate::ui) async fn snapshot(
+        &self,
+        expected_count: usize,
+    ) -> Result<UiSnapshot, ReadError> {
+        telemetry::measure("send_control_snapshot", async {
+            if !self.index_usable() {
                 return Err(ReadError::IncompleteSnapshot);
             }
             let pid = super::super::find_process(&self.config)?;
@@ -61,118 +77,170 @@ impl SendAccess {
             {
                 return Err(ReadError::AccessibilityUnavailable);
             }
-            if planning && self.regions.buttons.is_empty() {
-                return Err(ReadError::SendControlUnavailable);
+            if super::super::read_children(&self.seed.bus, root)
+                .await
+                .map_err(|_| ReadError::IncompleteSnapshot)?
+                != self.seed.children[self.regions.root]
+            {
+                return Err(ReadError::IncompleteSnapshot);
             }
-            let mut fresh = HashMap::new();
-            let mut links = HashMap::new();
-            let mut reads = 0;
-            for id in self.regions.anchors(planning) {
-                let old = &self.seed.snapshot.nodes[id];
-                let object = &self.seed.objects[id];
-                if id == self.regions.root {
-                    if super::super::read_children(&self.seed.bus, object)
+            let bus = &self.seed.bus;
+            let frame = self.regions.frame;
+            let editor = self.regions.editor;
+            let mut snapshot = self.seed.snapshot.clone();
+            snapshot.nodes[frame] = self.read_control(frame).await?;
+            let mut editor_node = self.read_control(editor).await?;
+            if editor_node.name != self.seed.snapshot.nodes[editor].name {
+                return Err(ReadError::ConversationChanged);
+            }
+            let text = super::super::text_proxy(bus, &self.seed.objects[editor])
+                .await
+                .map_err(|_| ReadError::IncompleteSnapshot)?;
+            let count = telemetry::node_call(text.character_count())
+                .await
+                .map_err(|_| ReadError::IncompleteSnapshot)?;
+            // 用微信实际报告的 UTF-16 长度读全文，避免只读预期长度时漏掉多余的后缀。
+            if usize::try_from(count).ok() != Some(expected_count) {
+                return Err(ReadError::DraftOutcomeUnknown);
+            }
+            editor_node.text = Some(
+                telemetry::node_call(text.get_text(0, count))
+                    .await
+                    .map_err(|_| ReadError::IncompleteSnapshot)?,
+            );
+            snapshot.nodes[editor] = editor_node;
+            let [button] = self.regions.buttons.as_slice() else {
+                return Err(ReadError::SendControlUnavailable);
+            };
+            let button_node = self.read_control(*button).await?;
+            let mut reads = 4;
+            if let Some(parent) = button_node.parent.filter(|parent| *parent != frame) {
+                let object = &self.seed.objects[parent];
+                snapshot.nodes[parent] =
+                    super::super::read_container(bus, object, &self.seed.snapshot.nodes[parent])
                         .await
-                        .map_err(|_| ReadError::IncompleteSnapshot)?
-                        != self.seed.children[id]
-                    {
-                        return Err(ReadError::IncompleteSnapshot);
-                    }
-                    reads += 1;
-                    continue;
-                }
-                let semantic = [
-                    self.regions.editor,
-                    self.regions.chats,
-                    self.regions.messages,
-                ]
-                .contains(&id)
-                    || ["frame", "button", "label"].contains(&old.role.as_str());
-                let observed = if semantic {
-                    super::super::read_node(&self.seed.bus, object, id, old.parent).await
-                } else {
-                    super::super::read_structure(&self.seed.bus, object, old).await
-                };
-                let (node, children) = observed
-                    .map_err(|_| ReadError::IncompleteSnapshot)?
-                    .ok_or(ReadError::IncompleteSnapshot)?;
-                if node.role != old.role {
-                    return Err(ReadError::IncompleteSnapshot);
-                }
-                if id == self.regions.editor && node.name != old.name {
-                    return Err(ReadError::ConversationChanged);
-                }
-                // 列表子项和编辑框内部可以随数据变化；其他定位父链改变时重新发现。
-                if ![
-                    self.regions.editor,
-                    self.regions.messages,
-                    self.regions.chats,
-                ]
-                .contains(&id)
-                    && !["button", "label"].contains(&old.role.as_str())
-                    && children != self.seed.children[id]
+                        .map_err(|_| ReadError::SendControlUnavailable)?
+                        .ok_or(ReadError::SendControlUnavailable)?;
+                if !super::super::read_children(bus, object)
+                    .await
+                    .map_err(|_| ReadError::SendControlUnavailable)?
+                    .contains(&self.seed.objects[*button])
                 {
-                    return Err(ReadError::IncompleteSnapshot);
+                    return Err(ReadError::SendControlUnavailable);
                 }
-                links.insert(id, children);
-                fresh.insert(id, node);
                 reads += 1;
             }
-            let mut lists = Vec::new();
-            for id in [self.regions.chats, self.regions.messages] {
-                let refs = links.get(&id).ok_or(ReadError::IncompleteSnapshot)?;
-                let mut rows = Vec::new();
-                for object in refs {
-                    let observed = super::super::read_node(
-                        &self.seed.bus,
-                        object,
-                        self.seed.snapshot.nodes.len() + rows.len(),
-                        Some(id),
-                    )
-                    .await
-                    .map_err(|_| ReadError::IncompleteSnapshot)?;
-                    reads += 1;
-                    if let Some((node, _)) = observed {
-                        rows.push(node);
-                    }
-                }
-                lists.push((id, rows));
-            }
-            // 查完行再核对子项顺序与聊天名称，避免拼接不同会话/不同列表版本。
-            for id in [self.regions.chats, self.regions.messages] {
-                if super::super::read_children(&self.seed.bus, &self.seed.objects[id])
-                    .await
-                    .map_err(|_| ReadError::IncompleteSnapshot)?
-                    != links[&id]
-                {
-                    return Err(ReadError::IncompleteSnapshot);
-                }
-            }
+            snapshot.nodes[*button] = button_node;
             let editor_name =
                 super::super::read_name(&self.seed.bus, &self.seed.objects[self.regions.editor])
                     .await
                     .map_err(|_| ReadError::IncompleteSnapshot)?;
-            if editor_name != fresh[&self.regions.editor].name {
+            if editor_name != snapshot.nodes[editor].name {
                 return Err(ReadError::ConversationChanged);
             }
             if super::super::find_process(&self.config)? != pid {
                 return Err(ReadError::ProcessNotFound);
             }
-            if self.built.elapsed() >= super::MAX_STRUCTURE_AGE || !self.invalidation.healthy() {
+            if !self.index_usable() {
                 return Err(ReadError::IncompleteSnapshot);
             }
-            let lists = lists
-                .try_into()
-                .map_err(|_| ReadError::IncompleteSnapshot)?;
-            let snapshot = regions::assemble(
-                &self.seed.snapshot,
-                fresh,
-                lists,
-                super::super::now_ms(),
-                started.elapsed().as_millis() as u64,
-            )?;
+            snapshot.captured_at_unix_ms = super::super::now_ms();
+            snapshot.observation = None;
             telemetry::region_stats(reads);
             Ok(snapshot)
+        })
+        .await
+    }
+
+    async fn read_control(&self, id: usize) -> Result<UiNode, ReadError> {
+        let old = &self.seed.snapshot.nodes[id];
+        let (node, _) = super::super::read_node_properties(
+            &self.seed.bus,
+            &self.seed.objects[id],
+            id,
+            old.parent,
+            false,
+        )
+        .await
+        .map_err(|_| ReadError::IncompleteSnapshot)?
+        .ok_or(ReadError::IncompleteSnapshot)?;
+        if node.role != old.role || (id != self.regions.editor && node.name != old.name) {
+            return Err(ReadError::IncompleteSnapshot);
+        }
+        Ok(node)
+    }
+}
+
+/// 一次点击绑定点击前实际核对的输入框。清空确认不可换成后来发现的其他对象。
+pub(in crate::ui) struct SendEditor {
+    bus: Connection,
+    object: ObjectRefOwned,
+    config: UiConfig,
+    pid: u32,
+    chat: String,
+}
+
+impl SendEditor {
+    pub(super) fn new(
+        captured: &super::super::Captured,
+        config: &UiConfig,
+        editor: &Editor,
+    ) -> Result<Self, ReadError> {
+        if captured.snapshot.pid != editor.pid
+            || captured
+                .snapshot
+                .node(editor.node_id)
+                .is_none_or(|node| node.name != editor.control.name)
+        {
+            return Err(ReadError::SendControlUnavailable);
+        }
+        let object = captured
+            .objects
+            .get(editor.node_id)
+            .ok_or(ReadError::SendControlUnavailable)?;
+        Ok(Self {
+            bus: captured.bus.clone(),
+            object: object.clone(),
+            config: config.clone(),
+            pid: editor.pid,
+            chat: editor.control.name.clone(),
+        })
+    }
+
+    pub(in crate::ui) async fn cleared_at(&self) -> Result<Option<u64>, ReadError> {
+        telemetry::measure("check_send_editor_empty", async {
+            if super::super::find_process(&self.config)? != self.pid {
+                return Err(ReadError::ProcessNotFound);
+            }
+            let text = super::super::text_proxy(&self.bus, &self.object)
+                .await
+                .map_err(|_| ReadError::AccessibilityUnavailable)?;
+            let count = telemetry::measure("send_editor_character_count", async {
+                telemetry::node_call(text.character_count())
+                    .await
+                    .map_err(|_| ReadError::AccessibilityUnavailable)
+            })
+            .await?;
+            telemetry::region_stats(1);
+            match count {
+                n if n > 0 => return Ok(None),
+                0 => {}
+                _ => return Err(ReadError::SendOutcomeUnknown),
+            }
+            // 微信切换会话时可能复用编辑框引用，只有原会话的空框才算受理。
+            let proxy = super::super::accessible_proxy(&self.bus, &self.object)
+                .await
+                .map_err(|_| ReadError::AccessibilityUnavailable)?;
+            let name = telemetry::measure("send_editor_name", async {
+                telemetry::node_call(proxy.name())
+                    .await
+                    .map_err(|_| ReadError::AccessibilityUnavailable)
+            })
+            .await?;
+            if name != self.chat {
+                return Err(ReadError::ConversationChanged);
+            }
+            Ok(Some(super::super::now_ms()))
         })
         .await
     }

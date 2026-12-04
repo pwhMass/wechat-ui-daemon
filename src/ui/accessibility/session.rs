@@ -21,7 +21,7 @@ mod events;
 mod send_access;
 
 pub(in crate::ui) use draft_access::DraftAccess;
-pub(in crate::ui) use send_access::SendAccess;
+pub(in crate::ui) use send_access::{SendAccess, SendEditor};
 
 const MAX_STRUCTURE_AGE: Duration = Duration::from_secs(5);
 
@@ -73,8 +73,13 @@ impl Session {
     }
 
     pub(in crate::ui) fn invalidate(&mut self) {
-        self.cached = None;
         self.write_index = None;
+        self.invalidate_messages();
+    }
+
+    pub(in crate::ui) fn invalidate_messages(&mut self) {
+        // 只保留定位引用及原到期时间。正文、空草稿结论与消息观察值都不能跨命令复用。
+        self.cached = None;
         if let Some(c) = &self.connected {
             c.invalidation.changed();
         }
@@ -273,11 +278,8 @@ impl Session {
         });
         if reusable {
             let captured = self.write_index.as_ref().unwrap().captured.clone();
-            match DraftAccess::open(captured, self.config.clone(), requested).await {
-                Ok(access) => return Ok(access),
-                // 空草稿冲突已经由实时正文确定，不能靠重发现绕过。
-                Err(ReadError::DraftNotEmpty) => return Err(ReadError::DraftNotEmpty),
-                Err(_) => {}
+            if let Ok(access) = DraftAccess::open(captured, self.config.clone(), requested).await {
+                return Ok(access);
             }
         }
         self.full().await?;
@@ -288,16 +290,6 @@ impl Session {
         DraftAccess::open(captured, self.config.clone(), requested).await
     }
 
-    pub(in crate::ui) fn draft_will_write(&mut self) {
-        // 输入通知会使消息缓存失效；写定位索引保留到原 5 秒期限。
-        // 它不缓存“输入框为空”的结论，每条命令都重新读正文，避免自己的 TextChanged
-        // 导致下一次草稿命令无条件遍历整树。
-        self.cached = None;
-        if let Some(c) = &self.connected {
-            c.invalidation.changed();
-        }
-    }
-
     pub(in crate::ui) async fn send_access(&mut self) -> Result<SendAccess, ReadError> {
         self.ensure().await?;
         if let Ok(access) = self.current_send_access() {
@@ -305,6 +297,24 @@ impl Session {
         }
         self.full().await?;
         self.current_send_access()
+    }
+
+    pub(in crate::ui) fn send_updates(&self) -> Option<tokio::sync::watch::Receiver<()>> {
+        self.connected
+            .as_ref()?
+            .invalidation
+            .subscribe_send_updates()
+    }
+
+    pub(in crate::ui) fn current_send_editor(
+        &self,
+        editor: &crate::draft::Editor,
+    ) -> Result<SendEditor, ReadError> {
+        let index = self
+            .write_index
+            .as_ref()
+            .ok_or(ReadError::SendControlUnavailable)?;
+        SendEditor::new(&index.captured, &self.config, editor)
     }
 
     pub(in crate::ui) fn current_send_access(&self) -> Result<SendAccess, ReadError> {
@@ -369,7 +379,7 @@ mod tests {
         );
         let first_generation = session.generation;
         assert!(session.write_index.is_some());
-        session.draft_will_write();
+        session.invalidate_messages();
         assert!(session.cached.is_none());
         assert!(session.write_index.is_some());
         // 只取得草稿访问上下文，验证定位复用与实时空草稿读取，不调用写方法。

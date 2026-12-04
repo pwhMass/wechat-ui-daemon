@@ -17,7 +17,7 @@ use atspi::{
 };
 
 mod session;
-pub(super) use session::{SendAccess, Session};
+pub(super) use session::{DraftAccess, SendAccess, SendEditor, Session};
 
 use super::UiConfig;
 use crate::{
@@ -101,6 +101,20 @@ async fn read_node(
     id: usize,
     parent: Option<usize>,
 ) -> Result<Option<(UiNode, Vec<ObjectRefOwned>)>, zbus::Error> {
+    let Some((node, proxy)) = read_node_properties(bus, object, id, parent, true).await? else {
+        return Ok(None);
+    };
+    let children = telemetry::node_call(proxy.get_children()).await?;
+    Ok(Some((node, children)))
+}
+
+async fn read_node_properties<'a>(
+    bus: &'a Connection,
+    object: &'a ObjectRefOwned,
+    id: usize,
+    parent: Option<usize>,
+    read_body: bool,
+) -> Result<Option<(UiNode, AccessibleProxy<'a>)>, zbus::Error> {
     let Some(destination) = object.name() else {
         return Ok(None);
     };
@@ -149,24 +163,11 @@ async fn read_node(
         None
     };
     let (name, name_truncated) = capped(telemetry::node_call(proxy.name()).await?);
-    let (text, text_truncated) = if interfaces.contains(Interface::Text) {
-        let text = TextProxy::builder(bus)
-            .destination(destination.as_str())?
-            .path(object.path().as_str())?
-            .cache_properties(CacheProperties::No)
-            .build()
-            .await?;
-        let count = telemetry::node_call(text.character_count()).await?.max(0) as usize;
-        let body = if count > 0 {
-            Some(telemetry::node_call(text.get_text(0, count.min(MAX_TEXT_CHARS) as i32)).await?)
-        } else {
-            None
-        };
-        (body, count > MAX_TEXT_CHARS)
+    let (text, text_truncated) = if read_body && interfaces.contains(Interface::Text) {
+        read_text(bus, object).await?
     } else {
         (None, false)
     };
-    let children = telemetry::node_call(proxy.get_children()).await?;
     Ok(Some((
         UiNode {
             id,
@@ -183,58 +184,74 @@ async fn read_node(
             text,
             text_truncated,
         },
-        children,
+        proxy,
     )))
+}
+
+async fn read_text(
+    bus: &Connection,
+    object: &ObjectRefOwned,
+) -> Result<(Option<String>, bool), zbus::Error> {
+    let text = text_proxy(bus, object).await?;
+    let count = telemetry::node_call(text.character_count()).await?.max(0) as usize;
+    let body = if count > 0 {
+        Some(telemetry::node_call(text.get_text(0, count.min(MAX_TEXT_CHARS) as i32)).await?)
+    } else {
+        None
+    };
+    Ok((body, count > MAX_TEXT_CHARS))
+}
+
+async fn text_proxy<'a>(
+    bus: &'a Connection,
+    object: &'a ObjectRefOwned,
+) -> Result<TextProxy<'a>, zbus::Error> {
+    TextProxy::builder(bus)
+        .destination(
+            object
+                .name()
+                .ok_or(zbus::Error::Failure("missing owner".into()))?
+                .as_str(),
+        )?
+        .path(object.path().as_str())?
+        .cache_properties(CacheProperties::No)
+        .build()
+        .await
 }
 
 async fn read_children(
     bus: &Connection,
     object: &ObjectRefOwned,
 ) -> Result<Vec<ObjectRefOwned>, zbus::Error> {
-    let proxy = AccessibleProxy::builder(bus)
-        .destination(
-            object
-                .name()
-                .ok_or(zbus::Error::Failure("missing owner".into()))?
-                .as_str(),
-        )?
-        .path(object.path().as_str())?
-        .cache_properties(CacheProperties::No)
-        .build()
-        .await?;
+    let proxy = accessible_proxy(bus, object).await?;
     telemetry::node_call(proxy.get_children()).await
 }
 
 async fn read_name(bus: &Connection, object: &ObjectRefOwned) -> Result<String, zbus::Error> {
-    let proxy = AccessibleProxy::builder(bus)
-        .destination(
-            object
-                .name()
-                .ok_or(zbus::Error::Failure("missing owner".into()))?
-                .as_str(),
-        )?
-        .path(object.path().as_str())?
-        .cache_properties(CacheProperties::No)
-        .build()
-        .await?;
+    let proxy = accessible_proxy(bus, object).await?;
     telemetry::node_call(proxy.name()).await
 }
 
-/// 非业务祖先只更新可见/启用状态、裁切矩形和直接子项。其名称、Text 和接口不参与发送判断。
-async fn read_structure(
-    bus: &Connection,
-    object: &ObjectRefOwned,
-    old: &UiNode,
-) -> Result<Option<(UiNode, Vec<ObjectRefOwned>)>, zbus::Error> {
+async fn accessible_proxy<'a>(
+    bus: &'a Connection,
+    object: &'a ObjectRefOwned,
+) -> Result<AccessibleProxy<'a>, zbus::Error> {
     let destination = object
         .name()
         .ok_or(zbus::Error::Failure("missing owner".into()))?;
-    let proxy = AccessibleProxy::builder(bus)
+    AccessibleProxy::builder(bus)
         .destination(destination.as_str())?
         .path(object.path().as_str())?
         .cache_properties(CacheProperties::No)
         .build()
-        .await?;
+        .await
+}
+
+async fn read_visible_geometry(
+    bus: &Connection,
+    object: &ObjectRefOwned,
+    proxy: &AccessibleProxy<'_>,
+) -> Result<Option<(UiState, Rect)>, zbus::Error> {
     let states = telemetry::node_call(proxy.get_state()).await?;
     let state = UiState {
         showing: states.contains(State::Showing),
@@ -248,7 +265,12 @@ async fn read_structure(
         return Ok(None);
     }
     let component = ComponentProxy::builder(bus)
-        .destination(destination.as_str())?
+        .destination(
+            object
+                .name()
+                .ok_or(zbus::Error::Failure("missing owner".into()))?
+                .as_str(),
+        )?
         .path(object.path().as_str())?
         .cache_properties(CacheProperties::No)
         .build()
@@ -264,11 +286,23 @@ async fn read_structure(
     if !bounds.has_area() {
         return Ok(None);
     }
-    let children = telemetry::node_call(proxy.get_children()).await?;
+    Ok(Some((state, bounds)))
+}
+
+/// 发送按钮的直接父容器只用于核对可见性和裁切矩形。
+async fn read_container(
+    bus: &Connection,
+    object: &ObjectRefOwned,
+    old: &UiNode,
+) -> Result<Option<UiNode>, zbus::Error> {
+    let proxy = accessible_proxy(bus, object).await?;
+    let Some((state, bounds)) = read_visible_geometry(bus, object, &proxy).await? else {
+        return Ok(None);
+    };
     let mut node = old.clone();
     node.state = state;
     node.bounds = Some(bounds);
-    Ok(Some((node, children)))
+    Ok(Some(node))
 }
 
 // 连接和对象引用保留在实例内部，绝不把 D-Bus 引用作为 HTTP 控件 ID 暴露。
@@ -492,13 +526,7 @@ async fn write_empty_editor(
         return Err(ReadError::DraftEditorUnavailable);
     }
     let destination = object.name().ok_or(ReadError::DraftEditorUnavailable)?;
-    let readable = TextProxy::builder(bus)
-        .destination(destination.as_str())
-        .map_err(|_| ReadError::DraftEditorUnavailable)?
-        .path(object.path().as_str())
-        .map_err(|_| ReadError::DraftEditorUnavailable)?
-        .cache_properties(CacheProperties::No)
-        .build()
+    let readable = text_proxy(bus, object)
         .await
         .map_err(|_| ReadError::DraftEditorUnavailable)?;
     // 写入前必须直接确认 CharacterCount 为 0；读取层对负计数的兼容处理，

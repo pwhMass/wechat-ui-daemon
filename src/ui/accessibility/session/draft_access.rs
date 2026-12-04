@@ -16,6 +16,10 @@ pub(in crate::ui) struct DraftAccess {
 }
 
 impl DraftAccess {
+    pub(in crate::ui) fn into_editor(self) -> Editor {
+        self.expected
+    }
+
     pub(super) async fn open(
         captured: super::super::Captured,
         config: UiConfig,
@@ -23,14 +27,14 @@ impl DraftAccess {
     ) -> Result<Option<Self>, ReadError> {
         let editor_id = wechat::current_conversation(&captured.snapshot)?.editor.id;
         let mut captured = captured;
-        refresh(&mut captured, editor_id).await?;
+        refresh(&mut captured, editor_id, false).await?;
         let selected = wechat::navigation::select(&captured.snapshot, requested)?;
         match wechat::navigation::read_selected(&captured.snapshot, &selected, 1) {
             Ok(_) => {}
             Err(ReadError::ConversationNotOpened) => return Ok(None),
             Err(error) => return Err(error),
         }
-        let expected = draft::prepare(&captured.snapshot, requested)?;
+        let expected = draft::editor(&captured.snapshot, requested)?;
         Ok(Some(Self {
             captured,
             config,
@@ -40,8 +44,7 @@ impl DraftAccess {
     }
 
     pub(in crate::ui) async fn write(&self, text: &str) -> Result<(), ReadError> {
-        // open 已实时读取并验证输入框，期间没有聚焦/点击等 UI 动作。
-        // 只保留紧邻设置的 CharacterCount==0；复用的是定位，空正文结论不跨命令保存。
+        // open 只验证定位和输入框状态。是否为空由紧邻设置的 CharacterCount 决定。
         super::super::write_empty_editor(
             &self.captured.bus,
             &self.captured.objects[self.editor_id],
@@ -57,20 +60,51 @@ impl DraftAccess {
         requested: &ConversationTarget,
         text: &str,
     ) -> Result<DraftResult, ReadError> {
-        refresh(&mut self.captured, self.editor_id).await?;
+        if let Ok(result) = self.verify_editor(text).await {
+            return Ok(result);
+        }
+        refresh(&mut self.captured, self.editor_id, true).await?;
         draft::verify(&self.captured.snapshot, requested, text)
+    }
+
+    async fn verify_editor(&self, text: &str) -> Result<DraftResult, ReadError> {
+        telemetry::measure("verify_draft_editor", async {
+            let bus = &self.captured.bus;
+            let object = &self.captured.objects[self.editor_id];
+            let (body, truncated) = super::super::read_text(bus, object)
+                .await
+                .map_err(|_| ReadError::DraftOutcomeUnknown)?;
+            if truncated || body.as_deref() != Some(text) {
+                return Err(ReadError::DraftOutcomeUnknown);
+            }
+            // 切换会话时微信可以复用编辑框引用，读完正文后还要核对当前会话名。
+            let name = super::super::read_name(bus, object)
+                .await
+                .map_err(|_| ReadError::DraftOutcomeUnknown)?;
+            if name != self.expected.control.name {
+                return Err(ReadError::ConversationChanged);
+            }
+            telemetry::region_stats(1);
+            Ok(DraftResult::ready(name, text, super::super::now_ms()))
+        })
+        .await
     }
 }
 
-async fn refresh(captured: &mut super::super::Captured, editor_id: usize) -> Result<(), ReadError> {
+async fn refresh(
+    captured: &mut super::super::Captured,
+    editor_id: usize,
+    read_body: bool,
+) -> Result<(), ReadError> {
     telemetry::measure("refresh_draft_target", async {
         super::checkpoints::check_window(captured).await?;
         let parent = captured.snapshot.nodes[editor_id].parent;
-        let (editor, _) = super::super::read_node(
+        let (editor, _) = super::super::read_node_properties(
             &captured.bus,
             &captured.objects[editor_id],
             editor_id,
             parent,
+            read_body,
         )
         .await
         .map_err(|_| ReadError::DraftEditorUnavailable)?

@@ -98,7 +98,7 @@ impl Context {
             run_id=%self.run_id, case_id=%self.case_id, client_request_id=%self.client_request_id, outcome, wait_ms);
     }
 
-    fn stage(&self, stage: &'static str, outcome: &'static str, elapsed_ms: f64) {
+    pub(crate) fn stage(&self, stage: &'static str, outcome: &'static str, elapsed_ms: f64) {
         tracing::debug!(target: "wechat_ui_daemon::telemetry", event="stage", request_id=%self.request_id,
             run_id=%self.run_id, case_id=%self.case_id, client_request_id=%self.client_request_id, stage, outcome, elapsed_ms);
     }

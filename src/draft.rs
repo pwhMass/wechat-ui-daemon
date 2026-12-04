@@ -44,6 +44,17 @@ pub struct DraftResult {
     pub captured_at_unix_ms: u64,
 }
 
+impl DraftResult {
+    pub(crate) fn ready(chat: String, text: &str, captured_at_unix_ms: u64) -> Self {
+        Self {
+            state: "draft_ready",
+            chat,
+            text_chars: text.chars().count(),
+            captured_at_unix_ms,
+        }
+    }
+}
+
 pub(crate) struct Editor {
     pub pid: u32,
     pub node_id: usize,
@@ -58,7 +69,10 @@ impl Editor {
     }
 }
 
-fn editor(snapshot: &UiSnapshot, requested: &ConversationTarget) -> Result<Editor, ReadError> {
+pub(crate) fn editor(
+    snapshot: &UiSnapshot,
+    requested: &ConversationTarget,
+) -> Result<Editor, ReadError> {
     let selected = wechat::navigation::select(snapshot, requested)?;
     let conversation = wechat::current_conversation(snapshot)?;
     let node = conversation.editor;
@@ -69,7 +83,7 @@ fn editor(snapshot: &UiSnapshot, requested: &ConversationTarget) -> Result<Edito
     {
         return Err(ReadError::DraftEditorUnavailable);
     }
-    // 必须具备 Text 接口，才有正文可用于空草稿检查；真正写入前还会直接确认字符计数为 0。
+    // Text 用于紧邻设置的空框检查和写后正文回读。
     Ok(Editor {
         pid: snapshot.pid,
         node_id: node.id,
@@ -102,6 +116,19 @@ pub(crate) fn verify(
     requested: &ConversationTarget,
     text: &str,
 ) -> Result<DraftResult, ReadError> {
+    let editor = verified_editor(snapshot, requested, text)?;
+    Ok(DraftResult::ready(
+        editor.control.name,
+        text,
+        snapshot.captured_at_unix_ms,
+    ))
+}
+
+pub(crate) fn verified_editor(
+    snapshot: &UiSnapshot,
+    requested: &ConversationTarget,
+    text: &str,
+) -> Result<Editor, ReadError> {
     let editor = editor(snapshot, requested)?;
     let node = snapshot
         .node(editor.node_id)
@@ -110,12 +137,7 @@ pub(crate) fn verify(
         return Err(ReadError::DraftOutcomeUnknown);
     }
     // 写入后输入框可能自动增高，只核对当前会话和完整正文，不强求编辑框几何保持不变。
-    Ok(DraftResult {
-        state: "draft_ready",
-        chat: editor.control.name,
-        text_chars: text.chars().count(),
-        captured_at_unix_ms: snapshot.captured_at_unix_ms,
-    })
+    Ok(editor)
 }
 
 #[cfg(test)]

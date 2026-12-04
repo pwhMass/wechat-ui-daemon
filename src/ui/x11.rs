@@ -461,16 +461,6 @@ pub(super) fn qr_png(config: &UiConfig, target: &Target) -> Result<Vec<u8>, Read
     Ok(png)
 }
 
-pub(super) fn outgoing(config: &UiConfig, target: &Target) -> Result<bool, ReadError> {
-    let pixels = capture_pixels(config, target, 1, ReadError::SendOutcomeUnknown)?;
-    Ok(crate::send::outgoing_pixels(
-        &pixels.rgb,
-        pixels.width,
-        pixels.height,
-        target.bounds,
-    ))
-}
-
 struct Pixels {
     rgb: Vec<u8>,
     width: usize,

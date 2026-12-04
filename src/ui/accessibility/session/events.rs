@@ -2,8 +2,9 @@
 use crate::{error::ReadError, ui::invalidation::Invalidation};
 use atspi::{
     ObjectRefOwned,
+    events::{EventBodyBorrowed, EventBodyQtBorrowed},
     proxy::registry::RegistryProxy,
-    zbus::{Connection, MatchRule, MessageStream, message::Type},
+    zbus::{Connection, MatchRule, Message, MessageStream, message::Type},
 };
 use futures_lite::StreamExt;
 use std::sync::{Arc, atomic::Ordering};
@@ -58,8 +59,10 @@ impl EventWatch {
                         Some(Ok(message))=> {
                             let header=message.header();
                             if header.interface().is_some_and(|i|i.as_str().starts_with("org.a11y.atspi.Event.") || i.as_str()=="org.a11y.atspi.Cache") {
-                                // 不解析/记录消息正文，不为每条通知排队一次采集。
                                 state.changed();
+                                if state.has_send_waiters() && wakes_send_observation(&message) {
+                                    state.notify_send_update();
+                                }
                             }
                         }
                         // 流错误/关闭包含不可恢复的缺口，重建前禁止使用定位缓存。
@@ -88,11 +91,66 @@ impl EventWatch {
         }
     }
 }
+
+fn wakes_send_observation(message: &Message) -> bool {
+    let header = message.header();
+    if !header
+        .interface()
+        .is_some_and(|name| name.as_str() == "org.a11y.atspi.Event.Object")
+        || !header
+            .member()
+            .is_some_and(|name| name.as_str() == "TextChanged")
+    {
+        return false;
+    }
+    // 只使用事件种类，不保存正文、对象或 payload。Qt 与标准 AT-SPI 的签名最后一项不同。
+    let body = message.body();
+    body.deserialize::<EventBodyQtBorrowed<'_>>()
+        .map(|event| event.kind)
+        .or_else(|_| {
+            body.deserialize::<EventBodyBorrowed<'_>>()
+                .map(|event| event.kind)
+        })
+        .is_ok_and(|detail| detail == "delete")
+}
+
 impl Drop for EventWatch {
     fn drop(&mut self) {
         // 即使上层请求 future 被取消，task 仍自行注销；它只接收通知，没有延迟 UI 动作。
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use atspi::events::{EventBodyOwned, EventBodyQtOwned};
+
+    #[test]
+    fn qt_and_standard_signals_wake_only_for_relevant_details() {
+        for (member, detail, expected) in [
+            ("StateChanged", "showing", false),
+            ("StateChanged", "selected", false),
+            ("TextChanged", "delete", true),
+            ("TextChanged", "insert", false),
+            ("PropertyChange", "accessible-name", false),
+        ] {
+            let signal =
+                || Message::signal("/event", "org.a11y.atspi.Event.Object", member).unwrap();
+            let mut qt = EventBodyQtOwned::default();
+            qt.kind = detail.into();
+            assert_eq!(
+                wakes_send_observation(&signal().build(&qt).unwrap()),
+                expected
+            );
+            let mut standard = EventBodyOwned::default();
+            standard.kind = detail.into();
+            assert_eq!(
+                wakes_send_observation(&signal().build(&standard).unwrap()),
+                expected
+            );
         }
     }
 }
