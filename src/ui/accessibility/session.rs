@@ -221,27 +221,29 @@ impl Session {
     pub(in crate::ui) async fn read(&mut self) -> Result<UiSnapshot, ReadError> {
         self.ensure().await?;
         let c = self.connected.as_ref().unwrap();
-        let usable = self.cached.as_ref().is_some_and(|cached| {
+        let Some(cached) = self.cached.as_ref().filter(|cached| {
             cache_usable(
                 cached.built.elapsed(),
                 cached.version,
                 c.invalidation.version(),
                 c.invalidation.healthy(),
             )
-        });
-        if !usable {
+        }) else {
             return self.full().await;
-        }
-        let cached = self.cached.as_ref().unwrap();
-        let version = c.invalidation.version();
+        };
+        // 两次校验都以缓存生成时的版本为准。通知可能在第一次校验通过后立即到达。
+        let version = cached.version;
         let built = cached.built;
         let attempt =
             telemetry::measure("check_key_nodes", checkpoints::refresh(&cached.captured)).await;
         match attempt {
             Ok(mut snapshot)
-                if c.invalidation.version() == version
-                    && c.invalidation.healthy()
-                    && built.elapsed() < MAX_STRUCTURE_AGE =>
+                if cache_usable(
+                    built.elapsed(),
+                    version,
+                    c.invalidation.version(),
+                    c.invalidation.healthy(),
+                ) =>
             {
                 self.annotate(&mut snapshot, "checked_cache", built);
                 Ok(snapshot)
@@ -361,6 +363,29 @@ mod tests {
         assert!(!cache_usable(MAX_STRUCTURE_AGE, 1, 1, true));
         assert!(!cache_usable(Duration::ZERO, 1, 2, true));
         assert!(!cache_usable(Duration::ZERO, 1, 1, false));
+    }
+
+    #[test]
+    fn notification_after_initial_check_invalidates_the_cached_revision() {
+        let state = Invalidation::default();
+        state.events_healthy.store(true, Ordering::Release);
+        state.geometry_healthy.store(true, Ordering::Release);
+        let captured = state.version();
+        assert!(cache_usable(
+            Duration::ZERO,
+            captured,
+            state.version(),
+            state.healthy()
+        ));
+
+        state.changed();
+
+        assert!(!cache_usable(
+            Duration::ZERO,
+            captured,
+            state.version(),
+            state.healthy()
+        ));
     }
     #[tokio::test]
     #[ignore = "manual same-user live WeChat query-only lifecycle acceptance"]
