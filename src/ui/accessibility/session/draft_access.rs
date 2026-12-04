@@ -34,12 +34,13 @@ impl DraftAccess {
         let mut captured = captured;
         refresh(&mut captured, editor_id, false).await?;
         let selected = wechat::navigation::select(&captured.snapshot, requested)?;
-        match wechat::navigation::read_selected(&captured.snapshot, &selected, 1) {
-            Ok(_) => {}
+        let conversation = match wechat::navigation::verify_open(&captured.snapshot, &selected) {
+            Ok(conversation) => conversation,
             Err(ReadError::ConversationNotOpened) => return Ok(None),
             Err(error) => return Err(error),
-        }
-        let expected = draft::editor(&captured.snapshot, requested)?;
+        };
+        let expected =
+            draft::editor_in_open_conversation(captured.snapshot.pid, &selected, conversation)?;
         Ok(Some(Self {
             captured,
             config,

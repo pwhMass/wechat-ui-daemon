@@ -38,15 +38,22 @@ pub struct ReadRequest {
     pub limit: usize,
 }
 
+pub(crate) const DEFAULT_LIMIT: usize = 20;
+
 fn default_limit() -> usize {
-    20
+    DEFAULT_LIMIT
+}
+
+pub(crate) fn validate_limit(limit: usize) -> Result<(), ReadError> {
+    if !(1..=100).contains(&limit) {
+        return Err(ReadError::InvalidLimit);
+    }
+    Ok(())
 }
 
 impl ReadRequest {
     pub fn validate(&self) -> Result<(), ReadError> {
-        if !(1..=100).contains(&self.limit) {
-            return Err(ReadError::InvalidLimit);
-        }
+        validate_limit(self.limit)?;
         if !self.target.is_valid() {
             return Err(ReadError::InvalidReadRequest);
         }
@@ -55,10 +62,19 @@ impl ReadRequest {
 }
 
 pub fn read_current(snapshot: &UiSnapshot, limit: usize) -> Result<CurrentMessages, ReadError> {
-    if !(1..=100).contains(&limit) {
-        return Err(ReadError::InvalidLimit);
-    }
-    let conversation = current_conversation(snapshot)?;
+    validate_limit(limit)?;
+    Ok(read_conversation(
+        snapshot,
+        current_conversation(snapshot)?,
+        limit,
+    ))
+}
+
+fn read_conversation(
+    snapshot: &UiSnapshot,
+    conversation: CurrentConversation<'_>,
+    limit: usize,
+) -> CurrentMessages {
     let list = conversation.list;
     let editor = conversation.editor;
 
@@ -101,14 +117,14 @@ pub fn read_current(snapshot: &UiSnapshot, limit: usize) -> Result<CurrentMessag
         })
         .collect();
 
-    Ok(CurrentMessages {
+    CurrentMessages {
         observation: snapshot.observation.clone(),
         chat: editor.name.clone(),
         scope: "visible",
         captured_at_unix_ms: snapshot.captured_at_unix_ms,
         limited,
         items,
-    })
+    }
 }
 
 // 消息读取和草稿写入共用会话识别，防止两条业务路径对“当前聊天”产生不同判断。

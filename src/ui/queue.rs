@@ -233,9 +233,7 @@ impl UiService {
         self.dispatch(Request::Snapshot).await
     }
     pub async fn current_messages(&self, limit: usize) -> Result<CurrentMessages, ReadError> {
-        if !(1..=100).contains(&limit) {
-            return Err(ReadError::InvalidLimit);
-        }
+        wechat::validate_limit(limit)?;
         self.dispatch(|reply| Request::Current(limit, reply)).await
     }
     pub async fn login_status(&self) -> Result<LoginStatus, ReadError> {

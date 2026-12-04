@@ -149,10 +149,7 @@ async fn current_messages(
     query: Result<Query<ReadOptions>, QueryRejection>,
 ) -> Result<Json<CurrentMessages>, ReadError> {
     let Query(options) = query.map_err(|_| ReadError::InvalidLimit)?;
-    let limit = options.limit.unwrap_or(20);
-    if !(1..=100).contains(&limit) {
-        return Err(ReadError::InvalidLimit);
-    }
+    let limit = options.limit.unwrap_or(wechat::DEFAULT_LIMIT);
     ui.current_messages(limit).await.map(Json)
 }
 

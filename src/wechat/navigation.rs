@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: MIT
 
+use super::{
+    ConversationTarget, CurrentConversation, current_conversation, read_conversation,
+    validate_limit,
+};
 use crate::{
     error::ReadError,
     login::{self, LoginState},
     model::{CurrentMessages, Rect, UiSnapshot},
     ui::Target,
-    wechat::{ConversationTarget, read_current},
 };
 
 pub(crate) struct Selection {
@@ -118,17 +121,29 @@ fn contains(outer: Rect, inner: Rect) -> bool {
             <= i64::from(outer.y) + i64::from(outer.height)
 }
 
+pub(crate) fn verify_open<'a>(
+    snapshot: &'a UiSnapshot,
+    selected: &Selection,
+) -> Result<CurrentConversation<'a>, ReadError> {
+    let conversation = current_conversation(snapshot)?;
+    // 列表中的目标存在，不代表右侧已完成切换；返回前还要核对实际消息区的会话名。
+    if conversation.editor.name != selected.title {
+        return Err(ReadError::ConversationNotOpened);
+    }
+    Ok(conversation)
+}
+
 pub(crate) fn read_selected(
     snapshot: &UiSnapshot,
     selected: &Selection,
     limit: usize,
 ) -> Result<CurrentMessages, ReadError> {
-    let messages = read_current(snapshot, limit)?;
-    // 列表中的目标存在，不代表右侧已完成切换；返回前还要核对实际消息区的会话名。
-    if messages.chat != selected.title {
-        return Err(ReadError::ConversationNotOpened);
-    }
-    Ok(messages)
+    validate_limit(limit)?;
+    Ok(read_conversation(
+        snapshot,
+        verify_open(snapshot, selected)?,
+        limit,
+    ))
 }
 
 #[cfg(test)]

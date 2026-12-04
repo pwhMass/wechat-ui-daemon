@@ -34,7 +34,7 @@ pub(super) async fn open_target(
         let snapshot = capture(config).await?;
         let selected = wechat::navigation::select(&snapshot, requested)?;
         // 已打开正确目标时直接读；再次点击既无必要，也可能影响客户端的手势判定。
-        match wechat::navigation::read_selected(&snapshot, &selected, 1) {
+        match wechat::navigation::verify_open(&snapshot, &selected) {
             Ok(_) => return Ok(snapshot),
             Err(ReadError::NoCurrentConversation | ReadError::ConversationNotOpened) => {}
             Err(error) => return Err(error),
@@ -73,7 +73,7 @@ pub(super) async fn open_target(
             if !ready.same_location(&observed) {
                 return Err(ReadError::ConversationChanged);
             }
-            match wechat::navigation::read_selected(&after, &observed, 1) {
+            match wechat::navigation::verify_open(&after, &observed) {
                 Ok(_) => return Ok(after),
                 Err(ReadError::NoCurrentConversation | ReadError::ConversationNotOpened) => {}
                 Err(error) => return Err(error),

@@ -74,10 +74,21 @@ pub(crate) fn editor(
     requested: &ConversationTarget,
 ) -> Result<Editor, ReadError> {
     let selected = wechat::navigation::select(snapshot, requested)?;
-    let conversation = wechat::current_conversation(snapshot)?;
+    let conversation =
+        wechat::navigation::verify_open(snapshot, &selected).map_err(|error| match error {
+            ReadError::ConversationNotOpened => ReadError::DraftEditorUnavailable,
+            other => other,
+        })?;
+    editor_in_open_conversation(snapshot.pid, &selected, conversation)
+}
+
+pub(crate) fn editor_in_open_conversation(
+    pid: u32,
+    selected: &wechat::navigation::Selection,
+    conversation: wechat::CurrentConversation<'_>,
+) -> Result<Editor, ReadError> {
     let node = conversation.editor;
-    if node.name != selected.title
-        || !node.state.enabled
+    if !node.state.enabled
         || !node.state.editable
         || !node.interfaces.iter().any(|i| i == "org.a11y.atspi.Text")
     {
@@ -85,11 +96,11 @@ pub(crate) fn editor(
     }
     // Text 用于紧邻设置的空框检查和写后正文回读。
     Ok(Editor {
-        pid: snapshot.pid,
+        pid,
         node_id: node.id,
         control: Target {
             frame: selected.control.frame,
-            frame_name: selected.control.frame_name,
+            frame_name: selected.control.frame_name.clone(),
             bounds: node.bounds.ok_or(ReadError::DraftEditorUnavailable)?,
             name: node.name.clone(),
         },
