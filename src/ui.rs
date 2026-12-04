@@ -63,24 +63,18 @@ impl UiConfig {
     }
 
     #[cfg(target_os = "linux")]
+    fn find_process(&self) -> Result<u32, crate::error::ReadError> {
+        crate::linux_process::find_wechat(self.pid, self.process_start_time)
+    }
+
+    #[cfg(target_os = "linux")]
     pub(crate) fn bound_to(pid: u32, address: Option<String>) -> io::Result<Self> {
         Ok(Self {
             pid: Some(pid),
             session_bus_address: address,
-            process_start_time: Some(process_start_time(pid)?),
+            process_start_time: Some(crate::linux_process::start_time(pid)?),
         })
     }
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) fn process_start_time(pid: u32) -> io::Result<u64> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))?;
-    // stat 的第 2 字段 comm 可含空格和括号，不能直接按空格切整行。
-    // 最后一个 ") " 之后从第 3 字段 state 开始，第 22 字段 starttime 的偏移为 19。
-    stat.rsplit_once(") ")
-        .and_then(|(_, fields)| fields.split_whitespace().nth(19))
-        .and_then(|field| field.parse().ok())
-        .ok_or_else(|| io::Error::other("cannot read process start identity"))
 }
 
 struct Backend {

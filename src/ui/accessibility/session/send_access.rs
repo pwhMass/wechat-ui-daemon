@@ -1,4 +1,8 @@
 // SPDX-License-Identifier: MIT
+use super::super::{
+    capture::{Captured, now_ms},
+    object,
+};
 use crate::{
     draft::Editor,
     error::ReadError,
@@ -16,7 +20,7 @@ use std::{sync::Arc, time::Instant};
 /// 发送命令持有的组件定位。聚焦/点击会使 Session 的数据缓存失效，但不会丢弃本命令
 /// 的只读句柄。这里只核对点击前需要的窗口、输入框及发送按钮。
 pub(in crate::ui) struct SendAccess {
-    seed: super::super::Captured,
+    seed: Captured,
     regions: Regions,
     config: UiConfig,
     built: Instant,
@@ -24,7 +28,7 @@ pub(in crate::ui) struct SendAccess {
 }
 impl SendAccess {
     pub(super) fn new(
-        seed: super::super::Captured,
+        seed: Captured,
         config: UiConfig,
         built: Instant,
         invalidation: Arc<Invalidation>,
@@ -59,7 +63,7 @@ impl SendAccess {
             if !self.index_usable() {
                 return Err(ReadError::IncompleteSnapshot);
             }
-            let pid = super::super::find_process(&self.config)?;
+            let pid = self.config.find_process()?;
             let root = &self.seed.objects[self.regions.root];
             let proxy = DBusProxy::new(&self.seed.bus)
                 .await
@@ -77,7 +81,7 @@ impl SendAccess {
             {
                 return Err(ReadError::AccessibilityUnavailable);
             }
-            if super::super::read_children(&self.seed.bus, root)
+            if object::read_children(&self.seed.bus, root)
                 .await
                 .map_err(|_| ReadError::IncompleteSnapshot)?
                 != self.seed.children[self.regions.root]
@@ -93,7 +97,7 @@ impl SendAccess {
             if editor_node.name != self.seed.snapshot.nodes[editor].name {
                 return Err(ReadError::ConversationChanged);
             }
-            let text = super::super::text_proxy(bus, &self.seed.objects[editor])
+            let text = object::text_proxy(bus, &self.seed.objects[editor])
                 .await
                 .map_err(|_| ReadError::IncompleteSnapshot)?;
             let count = telemetry::node_call(text.character_count())
@@ -117,11 +121,11 @@ impl SendAccess {
             if let Some(parent) = button_node.parent.filter(|parent| *parent != frame) {
                 let object = &self.seed.objects[parent];
                 snapshot.nodes[parent] =
-                    super::super::read_container(bus, object, &self.seed.snapshot.nodes[parent])
+                    object::read_container(bus, object, &self.seed.snapshot.nodes[parent])
                         .await
                         .map_err(|_| ReadError::SendControlUnavailable)?
                         .ok_or(ReadError::SendControlUnavailable)?;
-                if !super::super::read_children(bus, object)
+                if !object::read_children(bus, object)
                     .await
                     .map_err(|_| ReadError::SendControlUnavailable)?
                     .contains(&self.seed.objects[*button])
@@ -132,19 +136,19 @@ impl SendAccess {
             }
             snapshot.nodes[*button] = button_node;
             let editor_name =
-                super::super::read_name(&self.seed.bus, &self.seed.objects[self.regions.editor])
+                object::read_name(&self.seed.bus, &self.seed.objects[self.regions.editor])
                     .await
                     .map_err(|_| ReadError::IncompleteSnapshot)?;
             if editor_name != snapshot.nodes[editor].name {
                 return Err(ReadError::ConversationChanged);
             }
-            if super::super::find_process(&self.config)? != pid {
+            if self.config.find_process()? != pid {
                 return Err(ReadError::ProcessNotFound);
             }
             if !self.index_usable() {
                 return Err(ReadError::IncompleteSnapshot);
             }
-            snapshot.captured_at_unix_ms = super::super::now_ms();
+            snapshot.captured_at_unix_ms = now_ms();
             snapshot.observation = None;
             telemetry::region_stats(reads);
             Ok(snapshot)
@@ -154,7 +158,7 @@ impl SendAccess {
 
     async fn read_control(&self, id: usize) -> Result<UiNode, ReadError> {
         let old = &self.seed.snapshot.nodes[id];
-        let (node, _) = super::super::read_node_properties(
+        let (node, _) = object::read_node_properties(
             &self.seed.bus,
             &self.seed.objects[id],
             id,
@@ -182,7 +186,7 @@ pub(in crate::ui) struct SendEditor {
 
 impl SendEditor {
     pub(super) fn new(
-        captured: &super::super::Captured,
+        captured: &Captured,
         config: &UiConfig,
         editor: &Editor,
     ) -> Result<Self, ReadError> {
@@ -209,10 +213,10 @@ impl SendEditor {
 
     pub(in crate::ui) async fn cleared_at(&self) -> Result<Option<u64>, ReadError> {
         telemetry::measure("check_send_editor_empty", async {
-            if super::super::find_process(&self.config)? != self.pid {
+            if self.config.find_process()? != self.pid {
                 return Err(ReadError::ProcessNotFound);
             }
-            let text = super::super::text_proxy(&self.bus, &self.object)
+            let text = object::text_proxy(&self.bus, &self.object)
                 .await
                 .map_err(|_| ReadError::AccessibilityUnavailable)?;
             let count = telemetry::measure("send_editor_character_count", async {
@@ -228,7 +232,7 @@ impl SendEditor {
                 _ => return Err(ReadError::SendOutcomeUnknown),
             }
             // 微信切换会话时可能复用编辑框引用，只有原会话的空框才算受理。
-            let proxy = super::super::accessible_proxy(&self.bus, &self.object)
+            let proxy = object::accessible_proxy(&self.bus, &self.object)
                 .await
                 .map_err(|_| ReadError::AccessibilityUnavailable)?;
             let name = telemetry::measure("send_editor_name", async {
@@ -240,7 +244,7 @@ impl SendEditor {
             if name != self.chat {
                 return Err(ReadError::ConversationChanged);
             }
-            Ok(Some(super::super::now_ms()))
+            Ok(Some(now_ms()))
         })
         .await
     }

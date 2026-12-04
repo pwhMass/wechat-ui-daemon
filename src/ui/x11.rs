@@ -140,21 +140,18 @@ struct Desktop {
 impl Desktop {
     fn connect(config: &UiConfig, target: &Target) -> Result<Self, ReadError> {
         telemetry::measure_sync("x11_connect_validate", || {
-            let pid = super::accessibility::find_process(config)?;
+            let pid = config.find_process()?;
             // 使用绑定微信自己的 DISPLAY/XAUTHORITY，而不是 SSH 或 daemon 进程的桌面环境。
-            let environment = fs::read(format!("/proc/{pid}/environ")).map_err(unavailable)?;
-            let value = |key: &[u8]| {
-                environment
-                    .split(|b| *b == 0)
-                    .find_map(|item| item.strip_prefix(key))
-            };
-            let display = std::str::from_utf8(value(b"DISPLAY=").ok_or(ReadError::X11Unavailable)?)
-                .map_err(unavailable)?;
+            let environment = crate::linux_process::read_environment(pid).map_err(unavailable)?;
+            let display = crate::linux_process::env_value(&environment, b"DISPLAY")
+                .ok_or(ReadError::X11Unavailable)?;
+            let display = std::str::from_utf8(display).map_err(unavailable)?;
             let display = display.strip_prefix(':').ok_or(ReadError::X11Unavailable)?;
             let (number, screen) = display.split_once('.').unwrap_or((display, "0"));
             let number: u16 = number.parse().map_err(unavailable)?;
             let screen: usize = screen.parse().map_err(unavailable)?;
-            let authority = value(b"XAUTHORITY=").ok_or(ReadError::X11Unavailable)?;
+            let authority = crate::linux_process::env_value(&environment, b"XAUTHORITY")
+                .ok_or(ReadError::X11Unavailable)?;
             use std::os::unix::ffi::OsStrExt;
             let authority =
                 fs::read(std::ffi::OsStr::from_bytes(authority)).map_err(unavailable)?;

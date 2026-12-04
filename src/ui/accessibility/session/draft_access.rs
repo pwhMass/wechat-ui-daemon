@@ -1,4 +1,9 @@
 // SPDX-License-Identifier: MIT
+use super::super::{
+    capture::{Captured, now_ms},
+    draft::write_empty_editor,
+    object,
+};
 use crate::{
     draft::{self, DraftResult, Editor},
     error::ReadError,
@@ -9,7 +14,7 @@ use crate::{
 
 /// 一条 worker 命令持有的写入上下文。对象引用可以复用，编辑框的正文和状态不能复用。
 pub(in crate::ui) struct DraftAccess {
-    captured: super::super::Captured,
+    captured: Captured,
     config: UiConfig,
     editor_id: usize,
     expected: Editor,
@@ -21,7 +26,7 @@ impl DraftAccess {
     }
 
     pub(super) async fn open(
-        captured: super::super::Captured,
+        captured: Captured,
         config: UiConfig,
         requested: &ConversationTarget,
     ) -> Result<Option<Self>, ReadError> {
@@ -45,7 +50,7 @@ impl DraftAccess {
 
     pub(in crate::ui) async fn write(&self, text: &str) -> Result<(), ReadError> {
         // open 只验证定位和输入框状态。是否为空由紧邻设置的 CharacterCount 决定。
-        super::super::write_empty_editor(
+        write_empty_editor(
             &self.captured.bus,
             &self.captured.objects[self.editor_id],
             &self.config,
@@ -71,35 +76,35 @@ impl DraftAccess {
         telemetry::measure("verify_draft_editor", async {
             let bus = &self.captured.bus;
             let object = &self.captured.objects[self.editor_id];
-            let (body, truncated) = super::super::read_text(bus, object)
+            let (body, truncated) = object::read_text(bus, object)
                 .await
                 .map_err(|_| ReadError::DraftOutcomeUnknown)?;
             if truncated || body.as_deref() != Some(text) {
                 return Err(ReadError::DraftOutcomeUnknown);
             }
             // 切换会话时微信可以复用编辑框引用，读完正文后还要核对当前会话名。
-            let name = super::super::read_name(bus, object)
+            let name = object::read_name(bus, object)
                 .await
                 .map_err(|_| ReadError::DraftOutcomeUnknown)?;
             if name != self.expected.control.name {
                 return Err(ReadError::ConversationChanged);
             }
             telemetry::region_stats(1);
-            Ok(DraftResult::ready(name, text, super::super::now_ms()))
+            Ok(DraftResult::ready(name, text, now_ms()))
         })
         .await
     }
 }
 
 async fn refresh(
-    captured: &mut super::super::Captured,
+    captured: &mut Captured,
     editor_id: usize,
     read_body: bool,
 ) -> Result<(), ReadError> {
     telemetry::measure("refresh_draft_target", async {
         super::checkpoints::check_window(captured).await?;
         let parent = captured.snapshot.nodes[editor_id].parent;
-        let (editor, _) = super::super::read_node_properties(
+        let (editor, _) = object::read_node_properties(
             &captured.bus,
             &captured.objects[editor_id],
             editor_id,
@@ -114,7 +119,7 @@ async fn refresh(
             return Err(ReadError::ConversationChanged);
         }
         captured.snapshot.nodes[editor_id] = editor;
-        captured.snapshot.captured_at_unix_ms = super::super::now_ms();
+        captured.snapshot.captured_at_unix_ms = now_ms();
         captured.snapshot.observation = None;
         telemetry::region_stats(3);
         Ok(())

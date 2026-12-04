@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use crate::ui::process_start_time;
+use crate::linux_process::{has_wechat_comm, start_time, stat_fields};
 use nix::unistd::Uid;
 use std::{
     collections::{HashMap, HashSet},
@@ -54,10 +54,9 @@ pub(super) fn candidates(uid: Uid) -> io::Result<Vec<u32>> {
         let Ok(stat) = fs::read_to_string(entry.path().join("stat")) else {
             continue;
         };
-        let Some((_, fields)) = stat.rsplit_once(") ") else {
+        let Some(mut fields) = stat_fields(&stat) else {
             continue;
         };
-        let mut fields = fields.split_whitespace();
         let Some(state) = fields.next() else {
             continue;
         };
@@ -68,8 +67,7 @@ pub(super) fn candidates(uid: Uid) -> io::Result<Vec<u32>> {
             pid,
             parent,
             live: !matches!(state, "Z" | "X"),
-            wechat: fs::read_to_string(entry.path().join("comm"))
-                .is_ok_and(|name| name.trim() == "wechat"),
+            wechat: has_wechat_comm(&entry.path()),
         });
     }
     // fork 出的辅助进程在 exec 前可能暂时继承 comm=wechat；沿父链排除这些后代，
@@ -100,7 +98,7 @@ impl Identity {
         let identity = Self {
             pid,
             uid,
-            start_time: process_start_time(pid)?,
+            start_time: start_time(pid)?,
             executable: fs::canonicalize(executable)?,
         };
         identity.check()?;
@@ -111,7 +109,7 @@ impl Identity {
         let selected = select(&candidates(self.uid)?)?;
         // 同时核对“唯一实例、PID 启动时间、可执行路径”，防止目标退出后 PID 被复用，
         // 或运行期间出现另一个实例时，自动化继续操作不再明确的目标。
-        let same_start = process_start_time(self.pid).ok() == Some(self.start_time);
+        let same_start = start_time(self.pid).ok() == Some(self.start_time);
         let same_executable = fs::read_link(format!("/proc/{}/exe", self.pid))
             .ok()
             .as_ref()

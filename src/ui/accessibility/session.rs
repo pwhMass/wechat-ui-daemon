@@ -35,14 +35,14 @@ struct Connected {
 }
 
 struct Cached {
-    captured: super::Captured,
+    captured: super::capture::Captured,
     version: u64,
     built: Instant,
     structure_at: u64,
 }
 
 struct WriteIndex {
-    captured: super::Captured,
+    captured: super::capture::Captured,
     built: Instant,
 }
 
@@ -86,12 +86,13 @@ impl Session {
     }
 
     async fn ensure(&mut self) -> Result<(), ReadError> {
-        let pid = super::find_process(&self.config)?;
+        let pid = self.config.find_process()?;
         // 诊断库入口也绑定 starttime；重连不会偷偷改绑到复用同一 PID 的新进程。
         if self.config.process_start_time.is_none() {
             self.config.pid = Some(pid);
-            self.config.process_start_time =
-                Some(crate::ui::process_start_time(pid).map_err(|_| ReadError::ProcessNotFound)?);
+            self.config.process_start_time = Some(
+                crate::linux_process::start_time(pid).map_err(|_| ReadError::ProcessNotFound)?,
+            );
         }
         if let Some(c) = &self.connected {
             let owner_ok = if c.bus.is_closed() {
@@ -120,7 +121,7 @@ impl Session {
             }
         }
         if self.connected.is_none() {
-            let (bus, root, _) = super::connect_root(&self.config).await?;
+            let (bus, root, _) = super::connection::connect_root(&self.config).await?;
             let invalidation = Arc::new(Invalidation::default());
             let events = events::EventWatch::start(&bus, &root, invalidation.clone())
                 .await
@@ -138,9 +139,9 @@ impl Session {
         Ok(())
     }
 
-    async fn capture_bound(&self) -> Result<super::Captured, ReadError> {
+    async fn capture_bound(&self) -> Result<super::capture::Captured, ReadError> {
         let c = self.connected.as_ref().unwrap();
-        super::capture_on(&c.bus, &c.root, self.config.pid.unwrap()).await
+        super::capture::capture_on(&c.bus, &c.root, self.config.pid.unwrap()).await
     }
 
     pub(in crate::ui) async fn full(&mut self) -> Result<UiSnapshot, ReadError> {
@@ -273,7 +274,7 @@ impl Session {
         })
         .await
         .map_err(|_| ReadError::CaptureTimedOut)??;
-        super::set_draft(captured, &self.config, requested, expected, text).await
+        super::draft::set_draft(captured, &self.config, requested, expected, text).await
     }
 
     pub(in crate::ui) async fn draft_target(

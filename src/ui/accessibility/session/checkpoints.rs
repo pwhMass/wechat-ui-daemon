@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+use super::super::capture::Captured;
 use crate::{
     error::ReadError,
     model::{Rect, UiNode, UiSnapshot},
@@ -125,7 +126,7 @@ fn plan(snapshot: &UiSnapshot) -> Result<[(usize, Kind); 4], ReadError> {
     ])
 }
 
-pub(super) async fn refresh(captured: &super::super::Captured) -> Result<UiSnapshot, ReadError> {
+pub(super) async fn refresh(captured: &Captured) -> Result<UiSnapshot, ReadError> {
     let started = Instant::now();
     let selected = plan(&captured.snapshot)?;
     for (id, kind) in selected {
@@ -148,7 +149,7 @@ pub(super) async fn refresh(captured: &super::super::Captured) -> Result<UiSnaps
     Ok(snapshot)
 }
 
-pub(super) async fn check_window(captured: &super::super::Captured) -> Result<(), ReadError> {
+pub(super) async fn check_window(captured: &Captured) -> Result<(), ReadError> {
     // 草稿会改变输入区和消息视口，写入后不能要求整个消息列表布局不变。
     // 此处只检查应用窗口引用、主窗口可见性及几何，编辑框另行实时读取。
     for (id, kind) in plan(&captured.snapshot)?.into_iter().take(2) {
