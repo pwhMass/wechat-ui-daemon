@@ -138,20 +138,24 @@ impl Session {
         Ok(())
     }
 
-    async fn full_bound(&mut self) -> Result<super::Captured, ReadError> {
-        self.ensure().await?;
+    async fn capture_bound(&self) -> Result<super::Captured, ReadError> {
         let c = self.connected.as_ref().unwrap();
         super::capture_on(&c.bus, &c.root, self.config.pid.unwrap()).await
     }
 
     pub(in crate::ui) async fn full(&mut self) -> Result<UiSnapshot, ReadError> {
         self.ensure().await?;
+        self.full_connected().await
+    }
+
+    async fn full_connected(&mut self) -> Result<UiSnapshot, ReadError> {
         // 完整重同步失败后不能重新启用之前的索引。
         self.cached = None;
         self.write_index = None;
         let start = Instant::now();
+        // 采集前后的版本来自同一连接。这里不再重新发现应用或更换监听器。
         let before = self.connected.as_ref().unwrap().invalidation.version();
-        let captured = self.full_bound().await?;
+        let captured = self.capture_bound().await?;
         let c = self.connected.as_mut().unwrap();
         if c.geometry.is_none() {
             let frames: Vec<_> = captured
@@ -229,7 +233,7 @@ impl Session {
                 c.invalidation.healthy(),
             )
         }) else {
-            return self.full().await;
+            return self.full_connected().await;
         };
         // 两次校验都以缓存生成时的版本为准。通知可能在第一次校验通过后立即到达。
         let version = cached.version;
@@ -251,7 +255,7 @@ impl Session {
             // 局部查询失败只允许转为一次完整只读采集，不能执行或重试任何 UI 动作。
             _ => {
                 self.cached = None;
-                self.full().await
+                self.full_connected().await
             }
         }
     }
@@ -263,9 +267,12 @@ impl Session {
         text: &str,
     ) -> Result<(), ReadError> {
         self.invalidate();
-        let captured = tokio::time::timeout(Duration::from_secs(15), self.full_bound())
-            .await
-            .map_err(|_| ReadError::CaptureTimedOut)??;
+        let captured = tokio::time::timeout(Duration::from_secs(15), async {
+            self.ensure().await?;
+            self.capture_bound().await
+        })
+        .await
+        .map_err(|_| ReadError::CaptureTimedOut)??;
         super::set_draft(captured, &self.config, requested, expected, text).await
     }
 
@@ -284,7 +291,7 @@ impl Session {
                 return Ok(access);
             }
         }
-        self.full().await?;
+        self.full_connected().await?;
         let captured = match &self.write_index {
             Some(index) => index.captured.clone(),
             None => return Err(ReadError::IncompleteSnapshot),
@@ -297,7 +304,7 @@ impl Session {
         if let Ok(access) = self.current_send_access() {
             return Ok(access);
         }
-        self.full().await?;
+        self.full_connected().await?;
         self.current_send_access()
     }
 
