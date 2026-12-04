@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: MIT
-use super::super::capture::Captured;
+use super::super::{capture::Captured, object};
 use crate::{
     error::ReadError,
     model::{Rect, UiNode, UiSnapshot},
     telemetry, wechat,
 };
 use atspi::{
-    CoordType, ObjectRefOwned, State,
-    proxy::{accessible::AccessibleProxy, component::ComponentProxy},
-    zbus::{self, Connection, proxy::CacheProperties},
+    ObjectRefOwned,
+    zbus::{self, Connection},
 };
 use std::time::Instant;
 
@@ -53,47 +52,22 @@ impl Check {
 }
 
 async fn read(bus: &Connection, object: &ObjectRefOwned, kind: Kind) -> Result<Check, zbus::Error> {
-    let proxy = AccessibleProxy::builder(bus)
-        .destination(
-            object
-                .name()
-                .ok_or(zbus::Error::Failure("missing owner".into()))?
-                .as_str(),
-        )?
-        .path(object.path().as_str())?
-        .cache_properties(CacheProperties::No)
-        .build()
-        .await?;
+    let proxy = object::accessible_proxy(bus, object).await?;
     // 应用根只比较窗口引用，不递归展开或探测所有隐藏子项。
     if matches!(kind, Kind::Application) {
         return Ok(Check::Application(
             telemetry::node_call(proxy.get_children()).await?,
         ));
     }
-    let states = telemetry::node_call(proxy.get_state()).await?;
-    let visible = states.contains(State::Visible)
-        && states.contains(State::Showing)
-        && !states.contains(State::Defunct);
+    let state = object::read_state(&proxy).await?;
+    let visible = state.visible && state.showing && !state.defunct;
     if matches!(kind, Kind::Editor) {
         return Ok(Check::Editor {
             visible,
             name: telemetry::node_call(proxy.name()).await?,
         });
     }
-    let component = ComponentProxy::builder(bus)
-        .destination(object.name().unwrap().as_str())?
-        .path(object.path().as_str())?
-        .cache_properties(CacheProperties::No)
-        .build()
-        .await?;
-    let (x, y, width, height) =
-        telemetry::node_call(component.get_extents(CoordType::Screen)).await?;
-    let bounds = Rect {
-        x,
-        y,
-        width,
-        height,
-    };
+    let bounds = object::read_screen_bounds(bus, object).await?;
     Ok(match kind {
         Kind::Window => Check::Window { visible, bounds },
         Kind::Messages => Check::Messages {

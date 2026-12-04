@@ -101,16 +101,7 @@ impl Session {
                 let proxy = DBusProxy::new(&c.bus)
                     .await
                     .map_err(|_| ReadError::AccessibilityUnavailable)?;
-                match c.root.name() {
-                    Some(name) => {
-                        proxy
-                            .get_connection_unix_process_id(name.clone().into())
-                            .await
-                            .ok()
-                            == Some(pid)
-                    }
-                    None => false,
-                }
+                super::connection::owner_pid(&proxy, &c.root).await == Some(pid)
             };
             if !owner_ok
                 || (!c.invalidation.healthy() && c.opened.elapsed() > Duration::from_secs(1))

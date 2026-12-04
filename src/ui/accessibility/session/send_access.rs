@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 use super::super::{
     capture::{Captured, now_ms},
+    connection::owner_pid,
     object,
 };
 use crate::{
@@ -68,17 +69,7 @@ impl SendAccess {
             let proxy = DBusProxy::new(&self.seed.bus)
                 .await
                 .map_err(|_| ReadError::AccessibilityUnavailable)?;
-            if proxy
-                .get_connection_unix_process_id(
-                    root.name()
-                        .ok_or(ReadError::AccessibilityUnavailable)?
-                        .clone()
-                        .into(),
-                )
-                .await
-                .ok()
-                != Some(pid)
-            {
+            if owner_pid(&proxy, root).await != Some(pid) {
                 return Err(ReadError::AccessibilityUnavailable);
             }
             if object::read_children(&self.seed.bus, root)

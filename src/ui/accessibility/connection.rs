@@ -34,6 +34,12 @@ async fn connect(address: &str) -> Result<Connection, zbus::Error> {
         .await
 }
 
+pub(super) async fn owner_pid(dbus: &DBusProxy<'_>, object: &ObjectRefOwned) -> Option<u32> {
+    dbus.get_connection_unix_process_id(object.name()?.clone().into())
+        .await
+        .ok()
+}
+
 pub(super) async fn connect_root(
     config: &UiConfig,
 ) -> Result<(Connection, ObjectRefOwned, u32), ReadError> {
@@ -79,13 +85,7 @@ pub(super) async fn connect_root(
     // 应用名不能确定进程身份；向总线查询连接所属 PID，只遍历绑定微信注册的根。
     let mut roots = Vec::new();
     for application in applications {
-        if let Some(name) = application.name()
-            && dbus
-                .get_connection_unix_process_id(name.clone().into())
-                .await
-                .ok()
-                == Some(pid)
-        {
+        if owner_pid(&dbus, &application).await == Some(pid) {
             roots.push(application);
         }
     }

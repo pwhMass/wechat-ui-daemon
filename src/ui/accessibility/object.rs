@@ -40,25 +40,12 @@ pub(super) async fn read_node_properties<'a>(
     parent: Option<usize>,
     read_body: bool,
 ) -> Result<Option<(UiNode, AccessibleProxy<'a>)>, zbus::Error> {
-    let Some(destination) = object.name() else {
+    if object.name().is_none() {
         return Ok(None);
-    };
-    let proxy = AccessibleProxy::builder(bus)
-        .destination(destination.as_str())?
-        .path(object.path().as_str())?
-        .cache_properties(CacheProperties::No)
-        .build()
-        .await?;
+    }
+    let proxy = accessible_proxy(bus, object).await?;
     let role = telemetry::node_call(proxy.get_role()).await?.to_string();
-    let states = telemetry::node_call(proxy.get_state()).await?;
-    let state = UiState {
-        showing: states.contains(State::Showing),
-        visible: states.contains(State::Visible),
-        enabled: states.contains(State::Enabled),
-        focused: states.contains(State::Focused),
-        editable: states.contains(State::Editable),
-        defunct: states.contains(State::Defunct),
-    };
+    let state = read_state(&proxy).await?;
     // None 表示正常跳过隐藏分支，Err 才是读取失败；失败会写入 issues，防止误报完整快照。
     // application 是逻辑根，即使它本身没有普通控件的可见状态，也需要继续遍历。
     if state.defunct || (role != "application" && (!state.showing || !state.visible)) {
@@ -66,20 +53,7 @@ pub(super) async fn read_node_properties<'a>(
     }
     let interfaces = telemetry::node_call(proxy.get_interfaces()).await?;
     let bounds = if interfaces.contains(Interface::Component) {
-        let component = ComponentProxy::builder(bus)
-            .destination(destination.as_str())?
-            .path(object.path().as_str())?
-            .cache_properties(CacheProperties::No)
-            .build()
-            .await?;
-        let (x, y, width, height) =
-            telemetry::node_call(component.get_extents(CoordType::Screen)).await?;
-        let bounds = Rect {
-            x,
-            y,
-            width,
-            height,
-        };
+        let bounds = read_screen_bounds(bus, object).await?;
         if role != "application" && !bounds.has_area() {
             return Ok(None);
         }
@@ -175,23 +149,22 @@ pub(super) async fn accessible_proxy<'a>(
         .await
 }
 
-async fn read_visible_geometry(
-    bus: &Connection,
-    object: &ObjectRefOwned,
-    proxy: &AccessibleProxy<'_>,
-) -> Result<Option<(UiState, Rect)>, zbus::Error> {
+pub(super) async fn read_state(proxy: &AccessibleProxy<'_>) -> Result<UiState, zbus::Error> {
     let states = telemetry::node_call(proxy.get_state()).await?;
-    let state = UiState {
+    Ok(UiState {
         showing: states.contains(State::Showing),
         visible: states.contains(State::Visible),
         enabled: states.contains(State::Enabled),
         focused: states.contains(State::Focused),
         editable: states.contains(State::Editable),
         defunct: states.contains(State::Defunct),
-    };
-    if state.defunct || !state.showing || !state.visible {
-        return Ok(None);
-    }
+    })
+}
+
+pub(super) async fn read_screen_bounds(
+    bus: &Connection,
+    object: &ObjectRefOwned,
+) -> Result<Rect, zbus::Error> {
     let component = ComponentProxy::builder(bus)
         .destination(
             object
@@ -205,16 +178,12 @@ async fn read_visible_geometry(
         .await?;
     let (x, y, width, height) =
         telemetry::node_call(component.get_extents(CoordType::Screen)).await?;
-    let bounds = Rect {
+    Ok(Rect {
         x,
         y,
         width,
         height,
-    };
-    if !bounds.has_area() {
-        return Ok(None);
-    }
-    Ok(Some((state, bounds)))
+    })
 }
 
 /// 发送按钮的直接父容器只用于核对可见性和裁切矩形。
@@ -224,9 +193,14 @@ pub(super) async fn read_container(
     old: &UiNode,
 ) -> Result<Option<UiNode>, zbus::Error> {
     let proxy = accessible_proxy(bus, object).await?;
-    let Some((state, bounds)) = read_visible_geometry(bus, object, &proxy).await? else {
+    let state = read_state(&proxy).await?;
+    if state.defunct || !state.showing || !state.visible {
         return Ok(None);
-    };
+    }
+    let bounds = read_screen_bounds(bus, object).await?;
+    if !bounds.has_area() {
+        return Ok(None);
+    }
     let mut node = old.clone();
     node.state = state;
     node.bounds = Some(bounds);
