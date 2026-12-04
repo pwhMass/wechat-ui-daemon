@@ -20,6 +20,17 @@ impl Rect {
         self.width > 0 && self.height > 0
     }
 
+    pub(crate) fn contains(self, inner: Self) -> bool {
+        self.has_area()
+            && inner.has_area()
+            && inner.x >= self.x
+            && inner.y >= self.y
+            && i64::from(inner.x) + i64::from(inner.width)
+                <= i64::from(self.x) + i64::from(self.width)
+            && i64::from(inner.y) + i64::from(inner.height)
+                <= i64::from(self.y) + i64::from(self.height)
+    }
+
     pub fn intersects(self, other: Self) -> bool {
         self.has_area()
             && other.has_area()

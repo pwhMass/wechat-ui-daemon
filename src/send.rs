@@ -98,7 +98,7 @@ pub(crate) fn plan(
     let mut ancestor = Some(button);
     while let Some(n) = ancestor {
         if n.role != "application"
-            && (!n.state.enabled || !n.bounds.is_some_and(|b| contains(b, bounds)))
+            && (!n.state.enabled || !n.bounds.is_some_and(|b| b.contains(bounds)))
         {
             return Err(ReadError::SendControlUnavailable);
         }
@@ -123,17 +123,6 @@ pub(crate) fn accepted(chat: String, text: &str, captured_at_unix_ms: u64) -> Se
         captured_at_unix_ms,
         confirmation_source: "ui_editor_cleared",
     }
-}
-
-fn contains(outer: Rect, inner: Rect) -> bool {
-    outer.has_area()
-        && inner.has_area()
-        && inner.x >= outer.x
-        && inner.y >= outer.y
-        && i64::from(inner.x) + i64::from(inner.width)
-            <= i64::from(outer.x) + i64::from(outer.width)
-        && i64::from(inner.y) + i64::from(inner.height)
-            <= i64::from(outer.y) + i64::from(outer.height)
 }
 
 #[cfg(test)]

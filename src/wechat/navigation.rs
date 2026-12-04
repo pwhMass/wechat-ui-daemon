@@ -7,7 +7,7 @@ use super::{
 use crate::{
     error::ReadError,
     login::{self, LoginState},
-    model::{CurrentMessages, Rect, UiSnapshot},
+    model::{CurrentMessages, UiSnapshot},
     ui::Target,
 };
 
@@ -81,7 +81,7 @@ pub(crate) fn select(
     // 前面的 is_visible 已确认父链有效且无环，这里再检查裁切和启用状态。
     while let Some(node) = ancestor {
         if node.role != "application"
-            && (!node.state.enabled || !node.bounds.is_some_and(|clip| contains(clip, bounds)))
+            && (!node.state.enabled || !node.bounds.is_some_and(|clip| clip.contains(bounds)))
         {
             return Err(ReadError::TargetNotVisible);
         }
@@ -108,17 +108,6 @@ fn matches_title(target: &ConversationTarget, title: &str) -> bool {
         ConversationTarget::FileTransfer {} => ["文件传输助手", "File Transfer"].contains(&title),
         ConversationTarget::Name { name } => name == title,
     }
-}
-
-fn contains(outer: Rect, inner: Rect) -> bool {
-    outer.has_area()
-        && inner.has_area()
-        && inner.x >= outer.x
-        && inner.y >= outer.y
-        && i64::from(inner.x) + i64::from(inner.width)
-            <= i64::from(outer.x) + i64::from(outer.width)
-        && i64::from(inner.y) + i64::from(inner.height)
-            <= i64::from(outer.y) + i64::from(outer.height)
 }
 
 pub(crate) fn verify_open<'a>(
@@ -149,7 +138,7 @@ pub(crate) fn read_selected(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{CaptureIssue, UiNode, UiState};
+    use crate::model::{CaptureIssue, Rect, UiNode, UiState};
 
     #[test]
     fn captured_friend_and_group_layouts_bind_selection_to_the_message_area() {

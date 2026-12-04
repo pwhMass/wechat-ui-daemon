@@ -302,15 +302,13 @@ impl Desktop {
     }
     fn unobscured(&self, area: Rect) -> Result<(), ReadError> {
         let screen = &self.connection.setup().roots[self.screen];
-        if !contains(
-            Rect {
-                x: 0,
-                y: 0,
-                width: screen.width_in_pixels.into(),
-                height: screen.height_in_pixels.into(),
-            },
-            area,
-        ) {
+        let screen_bounds = Rect {
+            x: 0,
+            y: 0,
+            width: screen.width_in_pixels.into(),
+            height: screen.height_in_pixels.into(),
+        };
+        if !screen_bounds.contains(area) {
             return Err(ReadError::WindowChanged);
         }
         let tree = self
@@ -526,19 +524,8 @@ fn capture_pixels(
     })
 }
 
-fn contains(outer: Rect, inner: Rect) -> bool {
-    outer.has_area()
-        && inner.has_area()
-        && inner.x >= outer.x
-        && inner.y >= outer.y
-        && i64::from(inner.x) + i64::from(inner.width)
-            <= i64::from(outer.x) + i64::from(outer.width)
-        && i64::from(inner.y) + i64::from(inner.height)
-            <= i64::from(outer.y) + i64::from(outer.height)
-}
-
 fn map_bounds(frame: Rect, inner: Rect, physical: Rect) -> Result<Rect, ReadError> {
-    if !contains(frame, inner) || !physical.has_area() {
+    if !frame.contains(inner) || !physical.has_area() {
         return Err(ReadError::WindowChanged);
     }
     // AT-SPI 给出的坐标可能经过 DPI 缩放，不能直接当作 X11 像素点击。
@@ -563,7 +550,7 @@ fn map_bounds(frame: Rect, inner: Rect, physical: Rect) -> Result<Rect, ReadErro
         width: right - x,
         height: bottom - y,
     };
-    if !contains(physical, area) {
+    if !physical.contains(area) {
         return Err(ReadError::WindowChanged);
     }
     Ok(area)
