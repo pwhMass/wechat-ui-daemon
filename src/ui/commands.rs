@@ -63,14 +63,14 @@ async fn capture_with(config: &Backend, kind: CaptureKind) -> Result<UiSnapshot,
     .await
 }
 
-pub(super) async fn read_capture(config: &Backend) -> Result<UiSnapshot, ReadError> {
+pub(super) async fn read_capture(config: &Backend, limit: usize) -> Result<UiSnapshot, ReadError> {
     telemetry::measure("read_observation", async {
         #[cfg(target_os = "linux")]
         {
             tokio::time::timeout(Duration::from_secs(15), async {
                 let mut session = config.session.lock().await;
                 if config.reuse_index {
-                    session.read().await
+                    session.read(limit).await
                 } else {
                     session.messages().await
                 }
@@ -80,7 +80,7 @@ pub(super) async fn read_capture(config: &Backend) -> Result<UiSnapshot, ReadErr
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = config;
+            let _ = (config, limit);
             Err(ReadError::UnsupportedPlatform)
         }
     })

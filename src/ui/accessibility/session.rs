@@ -25,6 +25,7 @@ mod conversation_access;
 mod draft_access;
 mod events;
 mod intro_access;
+mod messages;
 mod send_access;
 mod status;
 mod title;
@@ -33,7 +34,9 @@ pub(in crate::ui) use checkpoints::CheckedWindow;
 pub(in crate::ui) use draft_access::DraftAccess;
 pub(in crate::ui) use send_access::{SendAccess, SendEditor};
 
-const MAX_STRUCTURE_AGE: Duration = Duration::from_secs(5);
+#[cfg(test)]
+use messages::cache_usable;
+use messages::{MAX_STRUCTURE_AGE, MessageRegion};
 
 struct Connected {
     bus: Connection,
@@ -45,20 +48,13 @@ struct Connected {
     opened: Instant,
 }
 
-struct Cached {
-    captured: super::capture::Captured,
-    version: u64,
-    built: Instant,
-    structure_at: u64,
-}
-
 /// 一个 worker 只持有一个 Session。稳定读取只检查四个关键节点，并复用消息行；
 /// 草稿另持定位索引，但空草稿判断、写入和回读都直接查询输入框。
 pub(in crate::ui) struct Session {
     startup: Option<Arc<crate::ui::startup::Startup>>,
     config: UiConfig,
     connected: Option<Connected>,
-    cached: Option<Cached>,
+    messages: MessageRegion,
     write_index: Option<super::capture::Captured>,
     generation: u64,
     revision: u64,
@@ -74,7 +70,7 @@ impl Session {
             startup: None,
             config,
             connected: None,
-            cached: None,
+            messages: MessageRegion::default(),
             write_index: None,
             generation: 0,
             revision: 0,
@@ -93,7 +89,7 @@ impl Session {
 
     pub(in crate::ui) fn invalidate_messages(&mut self) {
         // 定位引用由连接和实时控件检查验证。正文、空草稿结论与消息观察值都不能跨命令复用。
-        self.cached = None;
+        self.messages.clear();
         if let Some(c) = &self.connected {
             c.invalidation.changed();
         }
@@ -122,7 +118,7 @@ impl Session {
             {
                 self.status.clear();
                 self.connected = None;
-                self.cached = None;
+                self.messages.clear();
                 self.write_index = None;
             }
         }
@@ -189,7 +185,8 @@ impl Session {
 
     pub(in crate::ui) async fn navigation(&mut self) -> Result<UiSnapshot, ReadError> {
         self.ensure().await?;
-        self.refresh_or_capture(Scope::Navigation, "navigate").await
+        self.refresh_or_capture(Scope::Navigation, "navigate", 100)
+            .await
     }
 
     async fn capture_connected(
@@ -199,7 +196,7 @@ impl Session {
     ) -> Result<UiSnapshot, ReadError> {
         // 完整重同步失败后不能重新启用之前的索引。
         self.status.clear();
-        self.cached = None;
+        self.messages.clear();
         self.write_index = None;
         let start = Instant::now();
         // 采集前后的版本来自同一连接。这里不再重新发现应用或更换监听器。
@@ -249,6 +246,7 @@ impl Session {
         &mut self,
         scope: Scope,
         reason: &'static str,
+        limit: usize,
     ) -> Result<UiSnapshot, ReadError> {
         let c = self.connected.as_ref().unwrap();
         let started = Instant::now();
@@ -262,7 +260,7 @@ impl Session {
                 "navigation"
             };
             telemetry::Context::current().capture_path(mode, reason);
-            match conversation_access::refresh(seed, scope).await {
+            match conversation_access::refresh(seed, scope, limit).await {
                 Ok(captured)
                     if c.invalidation.healthy()
                         && wechat::current_conversation(&captured.snapshot).is_ok() =>
@@ -303,16 +301,11 @@ impl Session {
         }
         // 只有含正文的快照可以回给后续读请求，期间收到通知的快照也不参加复用。
         if scope == Scope::Messages {
-            self.cached = if complete && before == c.invalidation.version() {
-                Some(Cached {
-                    structure_at: captured.snapshot.captured_at_unix_ms,
-                    captured,
-                    version: before,
-                    built: started,
-                })
+            if complete && before == c.invalidation.version() {
+                self.messages.record(captured, before, started);
             } else {
-                None
-            };
+                self.messages.clear();
+            }
         }
         self.annotate(&mut output, mode, started);
         output
@@ -326,9 +319,9 @@ impl Session {
             revision: self.revision,
             mode: mode.into(),
             structure_captured_at_unix_ms: self
-                .cached
-                .as_ref()
-                .map_or(snapshot.captured_at_unix_ms, |c| c.structure_at),
+                .messages
+                .structure_at()
+                .unwrap_or(snapshot.captured_at_unix_ms),
             structure_age_ms: built.elapsed().as_millis() as u64,
             structure_max_age_ms: MAX_STRUCTURE_AGE.as_millis() as u64,
             event_watch_healthy: c.invalidation.events_healthy.load(Ordering::Acquire),
@@ -336,47 +329,18 @@ impl Session {
         });
     }
 
-    pub(in crate::ui) async fn read(&mut self) -> Result<UiSnapshot, ReadError> {
+    pub(in crate::ui) async fn read(&mut self, limit: usize) -> Result<UiSnapshot, ReadError> {
         self.ensure().await?;
         let c = self.connected.as_ref().unwrap();
-        let Some(cached) = self.cached.as_ref() else {
-            return self
-                .refresh_or_capture(Scope::Messages, "cache_empty")
-                .await;
-        };
-        if let Some(reason) = cache_rejection(
-            cached.built.elapsed(),
-            cached.version,
-            c.invalidation.version(),
-            c.invalidation.healthy(),
-        ) {
-            return self.refresh_or_capture(Scope::Messages, reason).await;
-        }
-        // 两次校验都以缓存生成时的版本为准。通知可能在第一次校验通过后立即到达。
-        let version = cached.version;
-        let built = cached.built;
-        telemetry::Context::current().capture_path("checked_cache", "key_nodes");
-        let attempt =
-            telemetry::measure("check_key_nodes", checkpoints::refresh(&cached.captured)).await;
-        match attempt {
-            Ok(mut snapshot)
-                if cache_usable(
-                    built.elapsed(),
-                    version,
-                    c.invalidation.version(),
-                    c.invalidation.healthy(),
-                ) =>
-            {
+        match self.messages.reuse(limit, &c.invalidation).await {
+            Ok((mut snapshot, built)) => {
                 self.annotate(&mut snapshot, "checked_cache", built);
                 Ok(snapshot)
             }
-            // 旧正文不再可信，先从定位索引刷新当前会话。
-            outcome => {
-                let reason = outcome
-                    .err()
-                    .map_or("cache_changed_during_check", |error| error.code());
-                self.cached = None;
-                self.refresh_or_capture(Scope::Messages, reason).await
+            Err(reason) => {
+                self.messages.clear();
+                self.refresh_or_capture(Scope::Messages, reason, limit)
+                    .await
             }
         }
     }
@@ -418,7 +382,7 @@ impl Session {
         {
             return Ok(access);
         }
-        self.refresh_or_capture(Scope::Navigation, "draft_locator_recheck")
+        self.refresh_or_capture(Scope::Navigation, "draft_locator_recheck", 100)
             .await?;
         let captured = match &self.write_index {
             Some(captured) => captured.clone(),
@@ -499,34 +463,13 @@ impl Session {
 
     pub(in crate::ui) async fn shutdown(&mut self) {
         self.status.clear();
-        self.cached = None;
+        self.messages.clear();
         self.write_index = None;
         if let Some(mut c) = self.connected.take()
             && let Some(events) = c._events.take()
         {
             events.shutdown().await;
         }
-    }
-}
-
-fn cache_usable(age: Duration, captured: u64, current: u64, healthy: bool) -> bool {
-    cache_rejection(age, captured, current, healthy).is_none()
-}
-
-fn cache_rejection(
-    age: Duration,
-    captured: u64,
-    current: u64,
-    healthy: bool,
-) -> Option<&'static str> {
-    if !healthy {
-        Some("listener_unhealthy")
-    } else if captured != current {
-        Some("cache_invalidated")
-    } else if age >= MAX_STRUCTURE_AGE {
-        Some("cache_expired")
-    } else {
-        None
     }
 }
 
@@ -568,7 +511,7 @@ mod tests {
     async fn live_state_reconnect() {
         let mut session = Session::new(UiConfig::from_env().unwrap());
         session.full().await.unwrap();
-        let first = session.read().await.unwrap();
+        let first = session.read(100).await.unwrap();
         let baseline = wechat::read_current(&first, 100).unwrap();
         assert!(
             baseline.chat == "文件传输助手",
@@ -582,7 +525,7 @@ mod tests {
         let first_generation = session.generation;
         assert!(session.write_index.is_some());
         session.invalidate_messages();
-        assert!(session.cached.is_none());
+        assert!(session.messages.is_empty());
         assert!(session.write_index.is_some());
         let first_revision = session.revision;
         tokio::time::sleep(MAX_STRUCTURE_AGE + Duration::from_millis(100)).await;
@@ -605,8 +548,8 @@ mod tests {
                 .iter()
                 .any(|node| node.parent == Some(list.id))
         );
-        assert!(session.cached.is_none());
-        let after_navigation = session.read().await.unwrap();
+        assert!(session.messages.is_empty());
+        let after_navigation = session.read(100).await.unwrap();
         assert_eq!(
             after_navigation.observation.as_ref().unwrap().mode,
             "regional_capture"
@@ -629,7 +572,7 @@ mod tests {
             events.shutdown().await;
         }
         tokio::time::sleep(Duration::from_millis(1100)).await;
-        let after = session.read().await.unwrap();
+        let after = session.read(100).await.unwrap();
         assert!(session.generation > first_generation);
         assert_eq!(after.observation.as_ref().unwrap().mode, "full_capture");
         let generation = session.generation;
@@ -643,7 +586,7 @@ mod tests {
             .close()
             .await
             .unwrap();
-        let after = session.read().await.unwrap();
+        let after = session.read(100).await.unwrap();
         assert!(session.generation > generation);
         let current = wechat::read_current(&after, 100).unwrap();
         assert!(baseline.chat == current.chat, "chat changed; title omitted");
@@ -656,7 +599,7 @@ mod tests {
         let old = session.config.process_start_time.unwrap();
         session.config.process_start_time = Some(old + 1);
         assert!(matches!(
-            session.read().await,
+            session.read(100).await,
             Err(ReadError::ProcessNotFound)
         ));
         session.shutdown().await;

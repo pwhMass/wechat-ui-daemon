@@ -17,7 +17,7 @@ pub(in crate::ui) async fn read_target(
     // 只有目标定位和切换需要侧栏。正文采集后再核对右侧会话的归属。
     let snapshot = open_target_with(config, &request.target, CaptureKind::Navigation).await?;
     let selected = wechat::navigation::select(&snapshot, &request.target)?;
-    let messages = read_capture(config).await?;
+    let messages = read_capture(config, request.limit).await?;
     telemetry::measure_sync("parse_messages", || {
         wechat::navigation::read_selected(&messages, &selected, request.limit)
     })

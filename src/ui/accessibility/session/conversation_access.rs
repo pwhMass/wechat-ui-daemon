@@ -64,7 +64,11 @@ impl Anchors {
     }
 }
 
-pub(super) async fn refresh(seed: &Captured, scope: Scope) -> Result<Captured, ReadError> {
+pub(super) async fn refresh(
+    seed: &Captured,
+    scope: Scope,
+    limit: usize,
+) -> Result<Captured, ReadError> {
     telemetry::measure("refresh_conversation", async {
         let started = Instant::now();
         let chat = wechat::current_conversation(&seed.snapshot)?;
@@ -166,9 +170,9 @@ pub(super) async fn refresh(seed: &Captured, scope: Scope) -> Result<Captured, R
         }
         // 导航只需要会话行，消息读取只需要消息列表的直接子项。
         let rows = if let Some(sidebar) = sidebar {
-            read_rows(&mut captured, sidebar, false).await?
+            read_rows(&mut captured, sidebar, None).await?
         } else {
-            read_rows(&mut captured, anchors.messages, true).await?
+            read_rows(&mut captured, anchors.messages, Some(limit)).await?
         };
         // 一组行采集期间，编辑框引用可能跨会话复用。用最后一次实时名称保护归属。
         if object::read_name(&captured.bus, &captured.objects[anchors.editor], "editor")
@@ -245,7 +249,12 @@ async fn refresh_ancestor_geometry(
     Ok(())
 }
 
-async fn read_rows(captured: &mut Captured, id: usize, body: bool) -> Result<usize, ReadError> {
+async fn read_rows(
+    captured: &mut Captured,
+    id: usize,
+    limit: Option<usize>,
+) -> Result<usize, ReadError> {
+    let body = limit.is_some();
     let list = if body { "messages" } else { "sidebar" };
     let container = captured.objects[id].clone();
     let children = object::read_children(&captured.bus, &container, list)
@@ -255,12 +264,17 @@ async fn read_rows(captured: &mut Captured, id: usize, body: bool) -> Result<usi
         return Err(ReadError::IncompleteSnapshot);
     }
     let mut seen = HashSet::new();
-    let mut rows = 0;
-    for child in children
+    let unique: Vec<_> = children
         .iter()
         .filter(|child| !child.is_null() && seen.insert(*child))
-    {
-        let index = captured.snapshot.nodes.len();
+        .collect();
+    let mut ordered = unique;
+    if body {
+        ordered.reverse();
+    }
+    let mut sampled = Vec::new();
+    for child in ordered {
+        let index = captured.snapshot.nodes.len() + sampled.len();
         let node = if body {
             object::read_message_row(&captured.bus, child, index, id).await
         } else {
@@ -275,14 +289,25 @@ async fn read_rows(captured: &mut Captured, id: usize, body: bool) -> Result<usi
             .await
             .map(|row| row.map(|(node, _)| node))
         };
-        let Some(node) = node.map_err(|_| ReadError::IncompleteSnapshot)? else {
-            continue;
-        };
-        captured.snapshot.nodes.push(node);
-        captured.objects.push(child.clone());
-        captured.children.push(Vec::new());
-        rows += 1;
+        if let Some(node) = node.map_err(|_| ReadError::IncompleteSnapshot)? {
+            sampled.push((node, child.clone()));
+            // One extra valid row preserves `limited`; non-row objects do not consume the budget.
+            if limit.is_some_and(|n| sampled.len() > n) {
+                break;
+            }
+        }
     }
+    let rows = sampled.len();
+    if body {
+        sampled.reverse();
+    }
+    for (mut node, child) in sampled {
+        node.id = captured.snapshot.nodes.len();
+        captured.snapshot.nodes.push(node);
+        captured.objects.push(child);
+        captured.children.push(Vec::new());
+    }
+    captured.message_limit = limit.filter(|&n| rows > n);
     if object::read_children(&captured.bus, &container, list)
         .await
         .map_err(|_| ReadError::IncompleteSnapshot)?

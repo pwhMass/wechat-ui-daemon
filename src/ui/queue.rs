@@ -214,7 +214,7 @@ impl UiService {
                     .scope(async {
                         match request {
                             Request::Current(limit, reply) => {
-                                let result = match read_capture(&config).await {
+                                let result = match read_capture(&config, limit).await {
                                     Ok(snapshot) => {
                                         telemetry::measure_sync("parse_messages", || {
                                             wechat::read_current(&snapshot, limit)

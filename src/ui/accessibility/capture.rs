@@ -27,6 +27,8 @@ pub(super) struct Captured {
     pub(super) bus: Connection,
     pub(super) objects: Vec<ObjectRefOwned>,
     pub(super) children: Vec<Vec<ObjectRefOwned>>,
+    /// None covers all loaded rows; Some(n) samples the tail for requests up to n.
+    pub(super) message_limit: Option<usize>,
 }
 
 pub(super) async fn capture_on(
@@ -131,6 +133,7 @@ pub(super) async fn capture_on(
             bus: bus.clone(),
             objects,
             children: links,
+            message_limit: None,
         })
     })
     .await
