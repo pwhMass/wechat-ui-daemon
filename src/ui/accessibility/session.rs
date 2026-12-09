@@ -26,6 +26,7 @@ mod draft_access;
 mod events;
 mod intro_access;
 mod send_access;
+mod title;
 
 pub(in crate::ui) use checkpoints::CheckedWindow;
 pub(in crate::ui) use draft_access::DraftAccess;

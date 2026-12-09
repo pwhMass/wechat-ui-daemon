@@ -11,7 +11,7 @@ use crate::{
 };
 use std::{collections::HashSet, time::Instant};
 
-struct Anchors {
+pub(super) struct Anchors {
     root: usize,
     frame: usize,
     messages: usize,
@@ -20,7 +20,7 @@ struct Anchors {
 }
 
 impl Anchors {
-    fn locate(snapshot: &UiSnapshot) -> Result<Self, ReadError> {
+    pub(super) fn locate(snapshot: &UiSnapshot) -> Result<Self, ReadError> {
         let chat = wechat::current_conversation(snapshot)?;
         let frame = snapshot
             .frame_of(chat.list)
@@ -79,7 +79,7 @@ pub(super) async fn refresh(seed: &Captured, scope: Scope) -> Result<Captured, R
             &mut captured.children,
             &lists,
         );
-        let anchors = Anchors::locate(&captured.snapshot)?;
+        let mut anchors = Anchors::locate(&captured.snapshot)?;
         let root = &captured.objects[anchors.root];
         if object::read_children(&captured.bus, root, "application_root")
             .await
@@ -100,11 +100,7 @@ pub(super) async fn refresh(seed: &Captured, scope: Scope) -> Result<Captured, R
         } else {
             None
         };
-        controls.extend([
-            (anchors.messages, "messages"),
-            (anchors.editor, "editor"),
-            (anchors.title, "chat_title"),
-        ]);
+        controls.extend([(anchors.messages, "messages"), (anchors.editor, "editor")]);
         let mut checked_parents = HashSet::from([anchors.root]);
         let mut layout_changed = false;
         for &(id, control) in &controls {
@@ -146,11 +142,24 @@ pub(super) async fn refresh(seed: &Captured, scope: Scope) -> Result<Captured, R
             captured.snapshot.nodes[id] = fresh;
         }
 
-        let title = &captured.snapshot.nodes[anchors.title];
-        let editor = &captured.snapshot.nodes[anchors.editor];
-        // 只比较本轮实读的标题。旧标题的父标签可能还保存着之前的会话名。
-        if title.name_truncated || editor.name_truncated || title.name != editor.name {
-            return Err(ReadError::ConversationNotOpened);
+        super::title::refresh(&mut captured, anchors.title, anchors.editor).await?;
+        // Repair compacts one branch, which can change snapshot-local IDs.
+        anchors = Anchors::locate(&captured.snapshot)?;
+        let sidebar = if scope == Scope::Navigation {
+            Some(wechat::navigation::sidebar(&captured.snapshot)?.id)
+        } else {
+            None
+        };
+        controls = vec![
+            (anchors.frame, "window"),
+            (anchors.messages, "messages"),
+            (anchors.editor, "editor"),
+        ];
+        if scope == Scope::Navigation {
+            controls.push((
+                wechat::navigation::sidebar(&captured.snapshot)?.id,
+                "sidebar",
+            ));
         }
         if layout_changed {
             refresh_ancestor_geometry(&mut captured, &controls, anchors.frame).await?;
@@ -178,7 +187,7 @@ pub(super) async fn refresh(seed: &Captured, scope: Scope) -> Result<Captured, R
     .await
 }
 
-fn remove_descendants(
+pub(super) fn remove_descendants(
     snapshot: &mut UiSnapshot,
     objects: &mut Vec<atspi::ObjectRefOwned>,
     children: &mut Vec<Vec<atspi::ObjectRefOwned>>,
