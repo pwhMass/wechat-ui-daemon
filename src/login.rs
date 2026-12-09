@@ -10,6 +10,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 
 pub(crate) mod intro;
+pub(crate) mod notice;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -256,6 +257,9 @@ pub(crate) fn plan(
     method: LoginMethod,
 ) -> Result<Option<(&'static str, Target)>, ReadError> {
     let observation = observe(snapshot);
+    if observation.status.state == LoginState::LoginRequired && notice::present(snapshot) {
+        return Err(ReadError::PopupBlocked);
+    }
     let (action, node) = match observation.status.state {
         LoginState::LoggedIn | LoginState::WaitingForConfirmation | LoginState::WaitingForScan => {
             // 这些状态无需再点击；尤其不能为了 qr 请求而退出已登录账号。
@@ -336,6 +340,39 @@ mod tests {
         add(&mut s, Some(1), "button", "二维码");
         s
     }
+    #[test]
+    fn only_the_exact_login_error_notice_is_acknowledged() {
+        let mut s = remembered();
+        let panel = add(&mut s, Some(1), "filler", "");
+        let label = add(&mut s, Some(panel), "label", "登录出现错误，请你重新登录。");
+        let button = add(&mut s, Some(panel), "button", "我知道了");
+        assert_eq!(status(&s).state, LoginState::LoginRequired);
+        assert_eq!(notice::target(&s).unwrap().name, "我知道了");
+        assert_eq!(
+            plan(&s, LoginMethod::Auto).unwrap_err(),
+            ReadError::PopupBlocked
+        );
+        for mode in 0..7 {
+            let mut bad = s.clone();
+            match mode {
+                0 => bad.nodes[label].name = "其他错误".into(),
+                1 => {
+                    add(&mut bad, Some(panel), "button", "我知道了");
+                }
+                2 => bad.nodes[button].state.enabled = false,
+                3 => bad.nodes[label].name_truncated = true,
+                4 => bad.truncated = true,
+                5 => bad.nodes[label].parent = Some(1),
+                _ => bad.nodes[button].bounds.as_mut().unwrap().x = 9999,
+            }
+            assert!(notice::target(&bad).is_none(), "mode {mode}");
+        }
+        // The same words inside a chat are never a login command.
+        add(&mut s, Some(1), "list", "会话");
+        add(&mut s, Some(1), "text", "搜索");
+        assert!(notice::target(&s).is_none());
+    }
+
     #[test]
     fn login_methods_choose_only_the_unique_supported_login_button() {
         let mut s = remembered();

@@ -235,26 +235,7 @@ impl Desktop {
             desktop.physical = *physical;
             // Openbox 会在客户端窗口外再包一层装饰窗口；根窗口的堆叠顺序使用这层祖先，
             // 但截图、几何和 PID 核对仍使用真正的客户端窗口。
-            let mut top = desktop.window;
-            for _ in 0..16 {
-                let tree = desktop
-                    .connection
-                    .query_tree(top)
-                    .map_err(changed)?
-                    .reply()
-                    .map_err(changed)?;
-                if tree.parent == root {
-                    desktop.top = top;
-                    break;
-                }
-                if tree.parent == 0 {
-                    break;
-                }
-                top = tree.parent;
-            }
-            if desktop.top == 0 {
-                return Err(ReadError::WindowChanged);
-            }
+            desktop.top = desktop.root_child(desktop.window)?;
             Ok(desktop)
         })
     }
@@ -305,7 +286,65 @@ impl Desktop {
             height: size.height.into(),
         })
     }
-    fn unobscured(&self, area: Rect) -> Result<(), ReadError> {
+    fn root_child(&self, mut window: Window) -> Result<Window, ReadError> {
+        for _ in 0..16 {
+            let tree = self
+                .connection
+                .query_tree(window)
+                .map_err(changed)?
+                .reply()
+                .map_err(changed)?;
+            if tree.parent == self.root {
+                return Ok(window);
+            }
+            if tree.parent == 0 {
+                break;
+            }
+            window = tree.parent;
+        }
+        Err(ReadError::WindowChanged)
+    }
+
+    /// A search popup is a separate managed Qt transient window. Permit exactly
+    /// that same-process, same-main-window, matching-geometry surface; every other
+    /// overlapping window is still rejected. Never use this exception for sends.
+    fn search_popup(&self, pid: u32, expected: Rect) -> Result<Window, ReadError> {
+        let mut matches = Vec::new();
+        for window in self
+            .property32(self.root, "_NET_CLIENT_LIST")?
+            .into_iter()
+            .take(128)
+        {
+            if window == self.window
+                || self.property32(window, "_NET_WM_PID").ok().as_deref() != Some(&[pid])
+                || self.property32(window, "WM_TRANSIENT_FOR").ok().as_deref()
+                    != Some(&[self.window])
+            {
+                continue;
+            }
+            let attributes = self
+                .connection
+                .get_window_attributes(window)
+                .map_err(changed)?
+                .reply()
+                .map_err(changed)?;
+            if attributes.map_state != MapState::VIEWABLE {
+                continue;
+            }
+            let actual = self.geometry(window)?;
+            // Qt and the WM round scaled rectangle edges independently.
+            if !same_popup_geometry(expected, actual) {
+                continue;
+            }
+            matches.push(self.root_child(window)?);
+        }
+        match matches.as_slice() {
+            [window] => Ok(*window),
+            _ => Err(ReadError::WindowChanged),
+        }
+    }
+
+    fn unobscured(&self, area: Rect, allowed_popup: Option<Window>) -> Result<(), ReadError> {
         let screen = &self.connection.setup().roots[self.screen];
         let screen_bounds = Rect {
             x: 0,
@@ -327,9 +366,15 @@ impl Desktop {
             .iter()
             .position(|w| *w == self.top)
             .ok_or(ReadError::WindowChanged)?;
+        if allowed_popup.is_some_and(|popup| !tree.children[index + 1..].contains(&popup)) {
+            return Err(ReadError::WindowChanged);
+        }
         // QueryTree 的子窗口从底到顶排列，只检查位于目标上方且可见的 InputOutput 窗口。
         // 这是保守的矩形遮挡检查，不尝试推断透明区域或复杂窗口形状。
         for window in &tree.children[index + 1..] {
+            if Some(*window) == allowed_popup {
+                continue;
+            }
             let attributes = self
                 .connection
                 .get_window_attributes(*window)
@@ -397,6 +442,32 @@ pub(super) fn click(
     focused: Option<FocusedWindow>,
     before_press: impl FnOnce() -> Result<(), ReadError>,
 ) -> Result<(), ReadError> {
+    click_with_popup(
+        config,
+        target,
+        release_delay_ms,
+        focused,
+        None,
+        before_press,
+    )
+}
+
+pub(super) fn click_search(
+    config: &UiConfig,
+    target: &Target,
+    popup: Rect,
+) -> Result<(), ReadError> {
+    click_with_popup(config, target, 20, None, Some(popup), || Ok(()))
+}
+
+fn click_with_popup(
+    config: &UiConfig,
+    target: &Target,
+    release_delay_ms: u32,
+    focused: Option<FocusedWindow>,
+    popup: Option<Rect>,
+    before_press: impl FnOnce() -> Result<(), ReadError>,
+) -> Result<(), ReadError> {
     let desktop = Desktop::connect(config, target)?;
     if focused
         .is_some_and(|window| window.id != desktop.window || window.geometry != desktop.physical)
@@ -404,7 +475,13 @@ pub(super) fn click(
         return Err(ReadError::WindowChanged);
     }
     let area = map_bounds(target.frame, target.bounds, desktop.physical)?;
-    desktop.unobscured(area)?;
+    let popup = popup
+        .map(|popup| {
+            let expected = map_bounds(target.frame, popup, desktop.physical)?;
+            desktop.search_popup(config.find_process()?, expected)
+        })
+        .transpose()?;
+    desktop.unobscured(area, popup)?;
     if desktop
         .property32(desktop.root, "_NET_ACTIVE_WINDOW")?
         .first()
@@ -496,7 +573,7 @@ fn capture_pixels(
     if !(minimum..=1024).contains(&area.width) || !(minimum..=1024).contains(&area.height) {
         return Err(invalid);
     }
-    desktop.unobscured(area)?;
+    desktop.unobscured(area, None)?;
     // GetImage 的位置是客户端窗口内坐标；area 则是根窗口上的像素坐标，需先减去原点。
     let mut image_stage = telemetry::Stage::new("x11_get_image");
     let reply = desktop
@@ -543,6 +620,18 @@ fn capture_pixels(
         width: area.width as usize,
         height: area.height as usize,
     })
+}
+
+fn same_popup_geometry(expected: Rect, actual: Rect) -> bool {
+    actual.has_area()
+        && [
+            (expected.x, actual.x),
+            (expected.y, actual.y),
+            (expected.width, actual.width),
+            (expected.height, actual.height),
+        ]
+        .into_iter()
+        .all(|(a, b)| (i64::from(a) - i64::from(b)).abs() <= 2)
 }
 
 fn map_bounds(frame: Rect, inner: Rect, physical: Rect) -> Result<Rect, ReadError> {
@@ -695,7 +784,11 @@ impl GeometryWatch {
                     Ok(Some(event)) => {
                         use x11rb::protocol::Event;
                         if matches!(&event,Event::DestroyNotify(e) if e.window==desktop.window) {
+                            state.login_hint();
                             break;
+                        }
+                        if matches!(&event, Event::UnmapNotify(e) if e.window == desktop.window) {
+                            state.login_hint();
                         }
                         let change = match &event {
                             Event::ConfigureNotify(e) => Some(("x11.configure", e.window)),
@@ -718,10 +811,12 @@ impl GeometryWatch {
                                 let Ok(geometry) = desktop.geometry(desktop.window) else {
                                     break;
                                 };
-                                observed_window
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .geometry = geometry;
+                                let mut previous =
+                                    observed_window.lock().unwrap_or_else(|e| e.into_inner());
+                                if previous.geometry != geometry {
+                                    state.login_hint();
+                                }
+                                previous.geometry = geometry;
                             }
                         } else if let Event::PropertyNotify(e) = event {
                             state.changed_by(super::invalidation::Change {
@@ -767,6 +862,37 @@ impl Drop for GeometryWatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn popup_geometry_allows_dpi_rounding_but_rejects_a_different_surface() {
+        let expected = Rect {
+            x: 257,
+            y: 142,
+            width: 334,
+            height: 369,
+        };
+        assert!(same_popup_geometry(
+            expected,
+            Rect {
+                width: 333,
+                ..expected
+            }
+        ));
+        assert!(!same_popup_geometry(expected, Rect { x: 270, ..expected }));
+        assert!(!same_popup_geometry(
+            expected,
+            Rect {
+                height: 600,
+                ..expected
+            }
+        ));
+        assert!(!same_popup_geometry(
+            expected,
+            Rect {
+                width: 0,
+                ..expected
+            }
+        ));
+    }
     #[test]
     fn maps_widget_relative_to_actual_client_geometry_at_different_dpi() {
         let frame = Rect {

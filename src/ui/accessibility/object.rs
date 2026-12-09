@@ -34,7 +34,9 @@ pub(super) async fn read_node(
         return Ok(None);
     };
     let skip_children = match scope {
-        Scope::Navigation => wechat::is_messages_list(&node),
+        Scope::Navigation => {
+            wechat::is_messages_list(&node) || wechat::navigation::is_sidebar(&node)
+        }
         Scope::Messages => wechat::navigation::is_sidebar(&node),
         Scope::Full => false,
     };

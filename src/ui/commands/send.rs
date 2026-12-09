@@ -477,6 +477,7 @@ mod send_region_tests {
             ReadRequest {
                 target: ConversationTarget::Name {
                     name: "微信团队".into(),
+                    chat_type: None,
                 },
                 limit: 100,
             },

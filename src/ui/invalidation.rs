@@ -124,6 +124,7 @@ impl EditorTextChange {
 /// 收到的通知被一次“清脏”覆盖。所有原子字段仅控制缓存，不能代替实际 UI 核对。
 #[derive(Default)]
 pub(super) struct Invalidation {
+    pub(super) login: Arc<super::auth::LoginSession>,
     #[cfg(target_os = "linux")]
     pub(super) startup: Option<Arc<super::startup::Startup>>,
     /// Message-body revision. Window changes also invalidate bodies, editor changes do not.
@@ -137,6 +138,9 @@ pub(super) struct Invalidation {
     top_window: AtomicU64,
     send_updates: watch::Sender<Option<EditorTextChange>>,
     media_updates: watch::Sender<Option<EditorTextChange>>,
+    // A coalesced wake-up only; no event is interpreted as search completion.
+    #[cfg(target_os = "linux")]
+    search_updates: watch::Sender<()>,
     #[cfg(target_os = "linux")]
     delete_probe: Mutex<Option<DeleteProbe>>,
     pub(super) events_healthy: AtomicBool,
@@ -151,15 +155,31 @@ struct WindowChange {
 }
 
 impl Invalidation {
+    #[cfg(target_os = "linux")]
+    pub(super) fn subscribe_search_updates(&self) -> watch::Receiver<()> {
+        self.search_updates.subscribe()
+    }
+    #[cfg(target_os = "linux")]
+    pub(super) fn has_search_waiters(&self) -> bool {
+        self.search_updates.receiver_count() != 0
+    }
+    #[cfg(target_os = "linux")]
+    pub(super) fn notify_search_update(&self) {
+        self.search_updates.send_replace(());
+    }
     pub(super) fn window_watch_started(&self, client: u32, top: u32) {
         self.client_window
             .store(u64::from(client), Ordering::Release);
         self.top_window.store(u64::from(top), Ordering::Release);
     }
     #[cfg(target_os = "linux")]
-    pub(super) fn with_startup(startup: Option<Arc<super::startup::Startup>>) -> Self {
+    pub(super) fn with_startup(
+        startup: Option<Arc<super::startup::Startup>>,
+        login: Arc<super::auth::LoginSession>,
+    ) -> Self {
         Self {
             startup,
+            login,
             ..Self::default()
         }
     }
@@ -299,15 +319,24 @@ impl Invalidation {
     pub(super) fn has_send_waiters(&self) -> bool {
         self.send_updates.receiver_count() != 0
     }
+    pub(super) fn event_waiters_stopped(&self) {
+        self.send_updates.send_replace(None);
+        self.media_updates.send_replace(None);
+    }
+    #[cfg(target_os = "linux")]
+    pub(super) fn login_hint(&self) {
+        self.login.hint();
+        self.event_waiters_stopped();
+    }
     pub(super) fn event_lost(&self) {
+        self.login.hint();
         self.events_healthy.store(false, Ordering::Release);
         self.changed_by(Change {
             source: "listener",
             signal: "atspi_stream_lost",
             ..Change::default()
         });
-        self.send_updates.send_replace(None);
-        self.media_updates.send_replace(None);
+        self.event_waiters_stopped();
     }
     pub(super) fn geometry_lost(&self) {
         self.geometry_healthy.store(false, Ordering::Release);
@@ -405,6 +434,47 @@ mod tests {
         updates.changed().await.unwrap();
         assert!(updates.borrow().is_none());
         assert!(state.subscribe_send_updates().is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn login_loss_revokes_editor_events_even_when_the_sender_and_path_are_reused() {
+        use crate::login::LoginState;
+        let state = Invalidation::default();
+        state.login.observe(LoginState::LoggedIn, 0);
+        state.events_healthy.store(true, Ordering::Release);
+        state.bind_editor(":1.5", "/editor");
+        state.bind_regions(vec![((":1.5".into(), "/row".into()), "message_row")]);
+        let old = state.login.lease();
+        let mut sends = state.subscribe_send_updates().unwrap();
+        let mut media = state.subscribe_media_updates().unwrap();
+        state.notify_send_update(EditorTextChange {
+            sender: ":1.5".into(),
+            path: "/editor".into(),
+            offset: 0,
+            length: 2,
+            received_at: Instant::now(),
+        });
+        state.login_hint();
+        sends.changed().await.unwrap();
+        media.changed().await.unwrap();
+        assert!(sends.borrow().is_none());
+        assert!(media.borrow().is_none());
+        state
+            .login
+            .observe(LoginState::LoginRequired, state.login.revision());
+        state.clear_bindings();
+        assert!(!state.is_editor(":1.5", "/editor"));
+        assert_eq!(state.event_region(":1.5", "/row"), "unknown");
+        state
+            .login
+            .observe(LoginState::LoggedIn, state.login.revision());
+        state.bind_editor(":1.5", "/editor");
+        assert_eq!(
+            old.check(),
+            Err(crate::error::ReadError::LoginSessionChanged)
+        );
+        assert!(state.login.lease().check().is_ok());
     }
 
     #[test]

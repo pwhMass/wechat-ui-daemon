@@ -53,6 +53,9 @@ pub(in crate::ui) async fn prepare_draft(
         }
         let end = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
+            if crate::ui::auth::Operation::current().is_some_and(|op| op.check().is_err()) {
+                return Err(ReadError::DraftOutcomeUnknown);
+            }
             if let Ok(Ok(after)) = tokio::time::timeout_at(end, capture(config)).await
                 && after.pid == expected.pid
                 && let Ok(result) = draft::verify(&after, &request.target, &request.text)
@@ -124,6 +127,9 @@ async fn verify_draft_indexed(
 ) -> Result<DraftResult, ReadError> {
     let end = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
+        if crate::ui::auth::Operation::current().is_some_and(|op| op.check().is_err()) {
+            return Err(ReadError::DraftOutcomeUnknown);
+        }
         if let Ok(Ok(result)) = tokio::time::timeout_at(end, access.verify(target, text)).await {
             return Ok(result);
         }

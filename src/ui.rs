@@ -2,6 +2,8 @@
 
 #[cfg(target_os = "linux")]
 mod accessibility;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod auth;
 mod commands;
 #[cfg(any(target_os = "linux", test))]
 mod invalidation;
@@ -81,17 +83,30 @@ impl UiConfig {
 
 struct Backend {
     reuse_index: bool,
+    login: std::sync::Arc<auth::LoginSession>,
     #[cfg(target_os = "linux")]
     session: tokio::sync::Mutex<accessibility::Session>,
 }
 impl Backend {
+    #[cfg(all(test, target_os = "linux"))]
     fn new(config: UiConfig, reuse_index: bool) -> Self {
+        Self::with_login(config, reuse_index, std::sync::Arc::default())
+    }
+    fn with_login(
+        config: UiConfig,
+        reuse_index: bool,
+        login: std::sync::Arc<auth::LoginSession>,
+    ) -> Self {
         #[cfg(not(target_os = "linux"))]
         let _ = config;
         Self {
             #[cfg(target_os = "linux")]
-            session: tokio::sync::Mutex::new(accessibility::Session::new(config)),
+            session: tokio::sync::Mutex::new(accessibility::Session::with_login(
+                config,
+                login.clone(),
+            )),
             reuse_index,
+            login,
         }
     }
 }

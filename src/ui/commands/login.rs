@@ -32,7 +32,7 @@ pub(in crate::ui) async fn start_login(
     method: LoginMethod,
 ) -> Result<LoginResult, ReadError> {
     telemetry::measure("start_login", async {
-        let snapshot = capture(config).await?;
+        let snapshot = dismiss_login_error(config, capture(config).await?).await?;
         let Some((action, target)) = login::plan(&snapshot, method)? else {
             return Ok(LoginResult {
                 action: "none",
@@ -102,5 +102,39 @@ pub(in crate::ui) async fn read_status(
     {
         let _ = config;
         Err(ReadError::UnsupportedPlatform)
+    }
+}
+
+// Only this explicit command acknowledges the known login-error notice. Status
+// reads and the background event observer never click or initiate a login.
+async fn dismiss_login_error(
+    config: &Backend,
+    snapshot: crate::model::UiSnapshot,
+) -> Result<crate::model::UiSnapshot, ReadError> {
+    let Some(target) = login::notice::target(&snapshot) else {
+        return Ok(snapshot);
+    };
+    x_action(config, target.clone(), XAction::Focus).await?;
+    let fresh = capture(config).await?;
+    if fresh.pid != snapshot.pid || login::notice::target(&fresh).as_ref() != Some(&target) {
+        return Err(ReadError::WindowChanged);
+    }
+    x_action(config, target, XAction::Click).await?;
+    let end = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let after = tokio::time::timeout_at(end, capture(config))
+            .await
+            .map_err(|_| ReadError::ActionOutcomeUnknown)?
+            .map_err(|_| ReadError::ActionOutcomeUnknown)?;
+        if after.pid != snapshot.pid {
+            return Err(ReadError::WindowChanged);
+        }
+        if !login::notice::present(&after) {
+            return Ok(after);
+        }
+        if tokio::time::Instant::now() >= end {
+            return Err(ReadError::ActionOutcomeUnknown);
+        }
+        telemetry::sleep(Duration::from_millis(100)).await;
     }
 }

@@ -34,12 +34,14 @@ pub(in crate::ui) struct SendAccess {
     regions: Regions,
     config: UiConfig,
     invalidation: Arc<Invalidation>,
+    login: crate::ui::auth::Lease,
 }
 impl SendAccess {
     pub(in crate::ui) async fn prepare_media(
         &self,
         target: &ConversationTarget,
     ) -> Result<Option<(Editor, WindowRevision)>, ReadError> {
+        self.login.check()?;
         let snapshot = &self.seed.snapshot;
         let chat = wechat::current_conversation(snapshot)?;
         if !wechat::navigation::matches_title(target, &chat.editor.name) {
@@ -166,18 +168,20 @@ impl SendAccess {
             seed,
             regions,
             config,
+            login: invalidation.login.lease(),
             invalidation,
         })
     }
     pub(in crate::ui) fn send_editor(&self, editor: &Editor) -> Result<SendEditor, ReadError> {
+        self.login.check()?;
         if editor.node_id != self.regions.editor {
             return Err(ReadError::SendControlUnavailable);
         }
-        SendEditor::new(&self.seed, &self.config, editor)
+        SendEditor::new(&self.seed, &self.config, editor, self.login.clone())
     }
 
     fn index_usable(&self) -> bool {
-        self.invalidation.healthy() && !self.seed.bus.is_closed()
+        self.login.check().is_ok() && self.invalidation.healthy() && !self.seed.bus.is_closed()
     }
 
     pub(in crate::ui) async fn snapshot(
@@ -328,6 +332,7 @@ pub(in crate::ui) struct SendEditor {
     config: UiConfig,
     pid: u32,
     chat: String,
+    login: crate::ui::auth::Lease,
 }
 
 impl SendEditor {
@@ -341,6 +346,9 @@ impl SendEditor {
         };
         tokio::time::timeout(Duration::from_secs(20), async {
             loop {
+                if self.login.check().is_err() {
+                    return false;
+                }
                 {
                     let update = updates.borrow_and_update();
                     if update.as_ref().is_some_and(|change| {
@@ -364,6 +372,7 @@ impl SendEditor {
         captured: &Captured,
         config: &UiConfig,
         editor: &Editor,
+        login: crate::ui::auth::Lease,
     ) -> Result<Self, ReadError> {
         if captured.snapshot.pid != editor.pid
             || captured
@@ -383,6 +392,7 @@ impl SendEditor {
             config: config.clone(),
             pid: editor.pid,
             chat: editor.control.name.clone(),
+            login,
         })
     }
 
@@ -412,7 +422,8 @@ impl SendEditor {
             while updates.changed().await.is_ok() {
                 let update = updates.borrow_and_update();
                 let deletion = update.as_ref()?;
-                if deletion.clears(sender, self.object.path_as_str(), pressed_at, text_utf16)
+                if self.login.check().is_ok()
+                    && deletion.clears(sender, self.object.path_as_str(), pressed_at, text_utf16)
                     && !self.bus.is_closed()
                     && self.config.find_process().ok() == Some(self.pid)
                 {
@@ -434,6 +445,9 @@ impl SendEditor {
 
     pub(in crate::ui) async fn cleared_at(&self) -> Result<Option<u64>, ReadError> {
         telemetry::measure("check_send_editor_empty", async {
+            self.login
+                .check()
+                .map_err(|_| ReadError::SendOutcomeUnknown)?;
             if self.config.find_process()? != self.pid {
                 return Err(ReadError::ProcessNotFound);
             }
@@ -451,6 +465,9 @@ impl SendEditor {
                 .map_err(|_| ReadError::AccessibilityUnavailable)
             })
             .await?;
+            self.login
+                .check()
+                .map_err(|_| ReadError::SendOutcomeUnknown)?;
             telemetry::region_stats(1);
             match count {
                 n if n > 0 => return Ok(None),
@@ -470,6 +487,9 @@ impl SendEditor {
             if name != self.chat {
                 return Err(ReadError::ConversationChanged);
             }
+            self.login
+                .check()
+                .map_err(|_| ReadError::SendOutcomeUnknown)?;
             Ok(Some(now_ms()))
         })
         .await

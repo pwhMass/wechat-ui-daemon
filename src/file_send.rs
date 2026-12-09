@@ -9,7 +9,10 @@ use http_body_util::BodyExt;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncWriteExt, BufWriter};
 
-use crate::{error::ReadError, wechat::ConversationTarget};
+use crate::{
+    error::ReadError,
+    wechat::{ChatType, ConversationTarget},
+};
 use staging::StagedFile;
 
 pub const MAX_FILE_BYTES: usize = 100 * 1024 * 1024;
@@ -23,15 +26,25 @@ pub(crate) async fn start_cleanup() -> Result<(), ReadError> {
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum FileUpload {
-    FileTransfer { filename: String },
-    Name { name: String, filename: String },
+    FileTransfer {
+        filename: String,
+    },
+    Name {
+        name: String,
+        chat_type: Option<ChatType>,
+        filename: String,
+    },
 }
 
 impl FileUpload {
     pub(crate) fn into_parts(self) -> (ConversationTarget, String) {
         match self {
             Self::FileTransfer { filename } => (ConversationTarget::FileTransfer {}, filename),
-            Self::Name { name, filename } => (ConversationTarget::Name { name }, filename),
+            Self::Name {
+                name,
+                chat_type,
+                filename,
+            } => (ConversationTarget::Name { name, chat_type }, filename),
         }
     }
 }
@@ -152,6 +165,24 @@ pub struct FileResult {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn upload_retains_chat_type_when_building_the_target() {
+        for (value, expected) in [
+            ("contact", super::ChatType::Contact),
+            ("group", super::ChatType::Group),
+        ] {
+            let query: super::FileUpload = serde_json::from_value(serde_json::json!({"kind":"name","name":"同名目标","chat_type":value,"filename":"synthetic.txt"})).unwrap();
+            let (target, filename) = query.into_parts();
+            assert_eq!(
+                target,
+                super::ConversationTarget::Name {
+                    name: "同名目标".into(),
+                    chat_type: Some(expected)
+                }
+            );
+            assert_eq!(filename, "synthetic.txt");
+        }
+    }
     use super::*;
     #[test]
     fn filenames_cannot_escape_the_private_upload_directory() {

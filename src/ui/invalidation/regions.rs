@@ -9,6 +9,18 @@ pub(super) struct Regions {
     sources: Mutex<HashMap<String, HashMap<String, &'static str>>>,
 }
 impl Invalidation {
+    pub(in crate::ui) fn clear_bindings(&self) {
+        *self
+            .regions
+            .editor
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        self.regions
+            .sources
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
     pub(in crate::ui) fn bind_editor(&self, sender: &str, path: &str) {
         *self
             .regions

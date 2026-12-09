@@ -201,6 +201,9 @@ async fn invalid_target_reads_are_rejected_before_accessing_ui() {
         r#"{"target":{"kind":"search","name":"示例"}}"#.into(),
         r#"{"target":{"kind":"name"}}"#.into(),
         r#"{"target":{"kind":"name","name":"  "}}"#.into(),
+        r#"{"target":{"kind":"name","name":"示例","chat_type":"friend"}}"#.into(),
+        r#"{"target":{"kind":"name","name":"示例","chat_type":1}}"#.into(),
+        r#"{"target":{"kind":"file_transfer","chat_type":"contact"}}"#.into(),
         r#"{"target":{"kind":"name","name":"示例\n会话"}}"#.into(),
         r#"{"target":{"kind":"file_transfer","name":"示例"}}"#.into(),
         r#"{"target":{"kind":"file_transfer"},"extra":1}"#.into(),
@@ -255,4 +258,44 @@ async fn valid_target_read_with_default_limit_dispatches_to_ui() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
+}
+
+#[cfg(not(target_os = "linux"))]
+#[tokio::test]
+async fn typed_names_are_accepted_for_read_draft_and_send() {
+    let app = http::router(UiService::start(UiConfig::default()));
+    for chat_type in ["contact", "group"] {
+        for operation in ["read", "draft", "send"] {
+            let mut body = serde_json::json!({"target":{"kind":"name","name":"同名目标","chat_type":chat_type}});
+            if operation != "read" {
+                body["text"] = "合成内容".into();
+            }
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::post(format!("/v1/messages/{operation}"))
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::NOT_IMPLEMENTED,
+                "{operation} {chat_type}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn login_session_changed_is_a_structured_conflict() {
+    use axum::response::IntoResponse;
+    let response = wechat_ui_daemon::error::ReadError::LoginSessionChanged.into_response();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["error"]["code"], "login_session_changed");
 }

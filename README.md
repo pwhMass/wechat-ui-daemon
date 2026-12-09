@@ -134,7 +134,7 @@ curl 'http://127.0.0.1:18700/v1/messages/current?limit=20'
 
 ## 图片发送
 
-`POST /v1/messages/send-image?kind=file_transfer` 直接接收图片原始字节。按名称选择目标使用 `?kind=name&name=...`，名称需要 URL 编码。单张图片上限 100 MiB（104,857,600 字节），超限返回 HTTP 413，其他格式返回 HTTP 415。daemon 根据实际内容解析 PNG/JPEG 格式和尺寸，保留原始编码交给微信处理。
+`POST /v1/messages/send-image?kind=file_transfer` 直接接收图片原始字节。按名称选择目标使用 `?kind=name&name=...`，可追加 `&chat_type=contact`（联系人）或 `&chat_type=group`（群聊）；名称需要 URL 编码。单张图片上限 100 MiB（104,857,600 字节），超限返回 HTTP 413，其他格式返回 HTTP 415。daemon 根据实际内容解析 PNG/JPEG 格式和尺寸，保留原始编码交给微信处理。
 
 ```bash
 curl -X POST 'http://127.0.0.1:18700/v1/messages/send-image?kind=file_transfer' \
@@ -149,7 +149,7 @@ curl -X POST 'http://127.0.0.1:18700/v1/messages/send-image?kind=file_transfer' 
 
 ## 文件发送
 
-`POST /v1/messages/send-file?kind=file_transfer&filename=report.txt` 接收原始文件字节。按名称选择目标使用 `kind=name&name=...&filename=...`。查询参数中的中文及特殊字符需要 URL 编码。
+`POST /v1/messages/send-file?kind=file_transfer&filename=report.txt` 接收原始文件字节。按名称选择目标使用 `kind=name&name=...&filename=...`，可追加 `chat_type=contact` 或 `chat_type=group`。查询参数中的中文及特殊字符需要 URL 编码。
 
 ```bash
 curl -X POST 'http://127.0.0.1:18700/v1/messages/send-file?kind=file_transfer&filename=report.txt' \
@@ -191,7 +191,7 @@ AT-SPI 或 X11 通知、关键检查失败，或缓存满 5 秒时，下一个�
 
 `mode` 可为 `full_capture`（扫描控件树并采集）、`regional_capture`（刷新当前会话和消息行）或 `checked_cache`（复用正文）。`revision` 是本 worker 的观察序号。复用消息时，`captured_at_unix_ms` 保留采集正文的时间，`structure_age_ms` 表示那份快照的年龄。5 秒用于限制正文缓存复用。
 
-`ui-tree`、登录状态及登录/二维码流程继续使用完整采集。切换聊天时，先用现有引用刷新目标会话行、标题和输入框；消息读取在确认切换后展开消息行。草稿和发送可以只采集消息列表容器。发送按钮定位异常时重新发现控件，点击后直接核对原输入框。
+`ui-tree` 和登录/二维码操作使用完整采集；登录状态先核对关键引用，无法确认时采集导航控件。切换聊天统一使用搜索框和搜索结果，结果事件唤醒局部检查；不读取左侧会话行，消息读取在确认切换后展开消息行。草稿和发送可以只采集消息列表容器。发送按钮定位异常时重新发现控件，点击后直接核对原输入框。
 
 ## 按目标读取会话
 
@@ -201,7 +201,7 @@ curl -X POST http://127.0.0.1:18700/v1/messages/read \
   -H 'Content-Type: application/json' \
   -d '{"target":{"kind":"file_transfer"},"limit":20}'
 
-# 按当前可见会话列表中的名称精确匹配
+# 搜索联系人和群聊，按名称精确匹配
 curl -X POST http://127.0.0.1:18700/v1/messages/read \
   -H 'Content-Type: application/json' \
   -d '{"target":{"kind":"name","name":"微信团队"}}'
@@ -209,17 +209,25 @@ curl -X POST http://127.0.0.1:18700/v1/messages/read \
 
 响应与 `/v1/messages/current` 相同，并带 `Cache-Control: no-store`。`limit` 默认 20，范围 1–100。`name` 必须是非空白字符串，最多 256 个字符，不含控制字符；名称按原文精确匹配，保留空格和大小写。未知字段、无效目标或格式返回 HTTP 400。
 
-本接口只查找当前可见会话列表，不搜索联系人、不滚动列表。行名称第一行是会话标题，后续预览和时间不参与匹配；`file_transfer` 支持中文“文件传输助手”和英文 `File Transfer`。名称不是微信 ID，同名检测也只覆盖本次可见列表，不能保证整个账号没有同名联系人或群聊。
+`name` 目标可选 `chat_type`：`contact` 只匹配联系人，`group` 只匹配群聊；省略时保持同时匹配两者的行为。指定类型后，另一分组的同名项不参与歧义判断；同一分组仍有多个同名项则返回 409。类型不匹配返回 404，不会退回其他分组。该参数同样适用于草稿、文字发送、图片和文件发送，`file_transfer` 不接受此字段。
 
-定位目标时读取左侧会话列表，确认目标后读取右侧消息。目标已经打开时跳过点击。切换后最多等待 5 秒观察目标会话，每次采集也受剩余预算限制。完整命令可能超过 5 秒。客户端切换会话本身可能改变未读状态。
+```json
+{"target":{"kind":"name","name":"同名目标","chat_type":"contact"},"limit":20}
+```
+
+本接口统一通过微信搜索定位会话，精确匹配「联系人／群聊」中的完整名称；`file_transfer` 匹配「功能」中的中文“文件传输助手”或英文 `File Transfer`。网络结果、聊天记录和「更多」不参与匹配。名称不是微信 ID；同名检测覆盖本次返回的本地搜索结果，不保证整个账号没有同名对象，不展开更多或滚动分页。英文标签仅有离线回归，中文流程已现场验证。
+
+搜索结果的名称／显示／结构事件用于唤醒检查，不作为搜索完成通知；查询和点击后的确认各有 5 秒预算，漏通知时最多每 100 ms 补查。没有固定等待结果稳定的延迟。命中后只查询目标状态和坐标，单击一次并核对右侧输入框的会话名称，最后清空自己的搜索。已有非空搜索会返回冲突，避免覆盖手动输入。文件传输助手已打开时可复用当前会话；已搜索确认的名称可用于后续草稿定位，仍实时检查输入框归属。完整命令可能超过 5 秒，切换会话可能改变未读状态。
 
 | 错误码 | 含义 |
 | --- | --- |
-| `conversation_not_found`（404） | 当前可见列表没有精确匹配项 |
-| `ambiguous_target_conversation`（409） | 列表中出现多个匹配项，无法唯一确定目标 |
+| `conversation_not_found`（404） | 截止时间内本地搜索结果没有精确匹配项 |
+| `ambiguous_target_conversation`（409） | 本地搜索结果出现多个匹配项，无法唯一确定目标 |
 | `conversation_not_fully_visible`（409） | 匹配项被截断、禁用或未完整显示在列表及祖先区域内 |
 | `wechat_not_logged_in` / `login_state_unknown`（409） | 尚未登录或当前界面无法可靠识别 |
+| `login_session_changed`（409） | 排队期间登录会话已更换；登录后需重新提交新请求 |
 | `wechat_popup_blocked`（409） | 主界面存在，但额外窗口阻挡了当前支持的布局 |
+| `search_not_empty`（409） | 搜索框已有内容，保留原内容并拒绝导航 |
 | `conversation_changed`（409） | 核对时窗口或目标位置发生变化 |
 | `conversation_not_opened`（409） | 不能确认目标已经打开，可能已经发生切换；先检查当前界面再决定是否重试 |
 
@@ -237,7 +245,7 @@ curl -X POST http://127.0.0.1:18700/v1/messages/draft \
   -d '{"target":{"kind":"file_transfer"},"text":"测试草稿"}'
 ```
 
-`target` 与按目标读取相同，支持 `file_transfer` 或当前可见列表中的精确 `name`。`text` 必填，长度为 1–2000 个 Unicode 标量值（按 Rust `chars` 计数）；控制字符仅允许换行 `\n` 和制表符 `\t`，不自动规范化或去掉空白。初版长度限制为实测客户端的 UTF-16 计数留出余量，以便在现有 4096 的 Text 读取上限内完整回读，不代表微信自身的输入上限。
+`target` 与按目标读取相同，支持 `file_transfer` 或搜索结果中的精确 `name`。`text` 必填，长度为 1–2000 个 Unicode 标量值（按 Rust `chars` 计数）；控制字符仅允许换行 `\n` 和制表符 `\t`，不自动规范化或去掉空白。初版长度限制为实测客户端的 UTF-16 计数留出余量，以便在现有 4096 的 Text 读取上限内完整回读，不代表微信自身的输入上限。
 
 返回示例：
 
@@ -336,6 +344,12 @@ curl --fail http://127.0.0.1:18700/v1/wechat/login/qr -o login-qr.png
 | `unknown` | 页面无法唯一识别、快照不完整或同时出现冲突标记 |
 
 状态来自客户端 UI，不代表网络在线、服务器认证状态或消息送达。中文作为主验收语言，英文保留补充回归；客户端版本为 Linux 微信 4.1.13.29。其他版本和语言需验证。未识别的页面返回 `unknown`，不会猜测并点击。
+
+登录生命周期独立于微信 PID 和 D-Bus 连接。同一进程退回登录页时，会撤销旧登录代次，清空消息、定位、搜索目标和编辑框事件绑定；再次登录后重新发现控件。旧队列任务不会跨登录继续执行。`unknown` 和 `blocked_by_popup` 会暂停业务操作，但不会直接认定退出登录。
+
+正常读写只检查内存中的登录代次。主窗口变化、已知主控件失效或监听断开时，事件先暂停旧句柄，串行 worker 再识别当前页面；不定时扫描登录状态。尚未产生写入的业务请求返回明确登录错误；写入、粘贴或点击发送已经可能发生时，保留对应的 `*_outcome_unknown` / `*_prepare_unknown`，不自动重试。
+
+客户端退回登录页时不自动重新登录。显式 `POST /v1/wechat/login/start` 可以关闭已采样的中文提示“登录出现错误，请你重新登录。”：要求同一提示区域内的唯一“我知道了”按钮和完整文案匹配，聚焦后复核再点击一次。其他提示保留；`GET` 查询保持只读。此处理不阻止用户在其他设备登录。
 
 正式 daemon 在后台通过同一个串行 worker 处理首次介绍页。目前只接受已采样的中文“微信 4.1.13”介绍文字、窗口布局和唯一关闭按钮；其他版本或说明窗口保留。启动连接建立、应用顶层窗口变化会触发局部检查，只展开额外的小窗口，遇到输入框或列表立即退出。正常收发消息不会增加检查调用，也没有定时扫描。
 

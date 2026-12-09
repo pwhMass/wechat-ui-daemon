@@ -184,6 +184,7 @@ mod tests {
             s,
             ConversationTarget::Name {
                 name: "示例好友".into(),
+                chat_type: None,
             },
             text,
         )

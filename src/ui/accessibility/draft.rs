@@ -105,6 +105,7 @@ pub(super) async fn write_empty_editor(
         .await
         .map_err(|_| ReadError::DraftEditorUnavailable)?;
     // 只设置文本，不发送按键、回车、剪贴板粘贴或“发送”按钮动作。最多尝试一次。
+    crate::ui::auth::before(crate::ui::auth::Effect::Draft)?;
     telemetry::draft_write_attempted();
     match telemetry::measure("set_text_once", async {
         telemetry::bus_call(

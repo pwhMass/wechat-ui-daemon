@@ -64,9 +64,9 @@ fn allowed(case: &Case) -> bool {
             target == &serde_json::json!({"kind":"file_transfer"})
                 || (path == "/v1/messages/read"
                     && target["kind"] == "name"
-                    && target["name"]
-                        .as_str()
-                        .is_some_and(|n| ["微信团队", "mrd2242", "哈哈"].contains(&n)))
+                    && target["name"].as_str().is_some_and(|n| {
+                        ["微信团队", "mrd2242", "哈哈", "codex_search_none_20261209"].contains(&n)
+                    }))
         }
         _ => false,
     }

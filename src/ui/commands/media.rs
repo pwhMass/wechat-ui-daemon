@@ -110,7 +110,13 @@ async fn send_media(
     };
 
     let prepared: Result<_, ReadError> = async {
-        let access = config.session.lock().await.send_access().await?;
+        let access = {
+            let mut session = config.session.lock().await;
+            if session.target_requires_search(target) {
+                return Ok(None);
+            }
+            session.send_access().await?
+        };
         let prepared = telemetry::measure(prepare, access.prepare_media(target)).await?;
         Ok(prepared.map(|(editor, revision)| (access, editor, revision)))
     }

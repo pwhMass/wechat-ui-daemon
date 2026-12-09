@@ -73,8 +73,8 @@ pub(super) async fn refresh(
         let started = Instant::now();
         let chat = wechat::current_conversation(&seed.snapshot)?;
         let mut lists = vec![chat.list.id];
-        if scope == Scope::Navigation {
-            lists.push(wechat::navigation::sidebar(&seed.snapshot)?.id);
+        if let Ok(sidebar) = wechat::navigation::sidebar(&seed.snapshot) {
+            lists.push(sidebar.id);
         }
         let mut captured = seed.clone();
         remove_descendants(
@@ -94,16 +94,6 @@ pub(super) async fn refresh(
         }
 
         let mut controls = vec![(anchors.frame, "window")];
-        let sidebar = if scope == Scope::Navigation {
-            let sidebar = wechat::navigation::sidebar(&captured.snapshot)?;
-            if captured.snapshot.frame_of(sidebar) != Some(anchors.frame) {
-                return Err(ReadError::ConversationChanged);
-            }
-            controls.push((sidebar.id, "sidebar"));
-            Some(sidebar.id)
-        } else {
-            None
-        };
         controls.extend([(anchors.messages, "messages"), (anchors.editor, "editor")]);
         let mut checked_parents = HashSet::from([anchors.root]);
         let mut layout_changed = false;
@@ -141,38 +131,26 @@ pub(super) async fn refresh(
             .map_err(|_| ReadError::IncompleteSnapshot)?
             .filter(|(fresh, _)| fresh.role == old.role)
             .ok_or(ReadError::IncompleteSnapshot)?;
-            layout_changed |=
-                (id == anchors.frame || sidebar == Some(id)) && fresh.bounds != old.bounds;
+            layout_changed |= id == anchors.frame && fresh.bounds != old.bounds;
             captured.snapshot.nodes[id] = fresh;
         }
 
         super::title::refresh(&mut captured, anchors.title, anchors.editor).await?;
         // Repair compacts one branch, which can change snapshot-local IDs.
         anchors = Anchors::locate(&captured.snapshot)?;
-        let sidebar = if scope == Scope::Navigation {
-            Some(wechat::navigation::sidebar(&captured.snapshot)?.id)
-        } else {
-            None
-        };
         controls = vec![
             (anchors.frame, "window"),
             (anchors.messages, "messages"),
             (anchors.editor, "editor"),
         ];
-        if scope == Scope::Navigation {
-            controls.push((
-                wechat::navigation::sidebar(&captured.snapshot)?.id,
-                "sidebar",
-            ));
-        }
         if layout_changed {
             refresh_ancestor_geometry(&mut captured, &controls, anchors.frame).await?;
         }
-        // 导航只需要会话行，消息读取只需要消息列表的直接子项。
-        let rows = if let Some(sidebar) = sidebar {
-            read_rows(&mut captured, sidebar, None).await?
+        // 搜索负责导航，控件刷新不再展开任何左侧会话行。
+        let rows = if scope == Scope::Messages {
+            read_rows(&mut captured, anchors.messages, limit).await?
         } else {
-            read_rows(&mut captured, anchors.messages, Some(limit)).await?
+            0
         };
         // 一组行采集期间，编辑框引用可能跨会话复用。用最后一次实时名称保护归属。
         if object::read_name(&captured.bus, &captured.objects[anchors.editor], "editor")
@@ -249,13 +227,8 @@ async fn refresh_ancestor_geometry(
     Ok(())
 }
 
-async fn read_rows(
-    captured: &mut Captured,
-    id: usize,
-    limit: Option<usize>,
-) -> Result<usize, ReadError> {
-    let body = limit.is_some();
-    let list = if body { "messages" } else { "sidebar" };
+async fn read_rows(captured: &mut Captured, id: usize, limit: usize) -> Result<usize, ReadError> {
+    let list = "messages";
     let container = captured.objects[id].clone();
     let children = object::read_children(&captured.bus, &container, list)
         .await
@@ -269,45 +242,28 @@ async fn read_rows(
         .filter(|child| !child.is_null() && seen.insert(*child))
         .collect();
     let mut ordered = unique;
-    if body {
-        ordered.reverse();
-    }
+    ordered.reverse();
     let mut sampled = Vec::new();
     for child in ordered {
         let index = captured.snapshot.nodes.len() + sampled.len();
-        let node = if body {
-            object::read_message_row(&captured.bus, child, index, id).await
-        } else {
-            object::read_node_properties(
-                &captured.bus,
-                child,
-                index,
-                Some(id),
-                false,
-                "sidebar_row",
-            )
-            .await
-            .map(|row| row.map(|(node, _)| node))
-        };
+        let node = object::read_message_row(&captured.bus, child, index, id).await;
         if let Some(node) = node.map_err(|_| ReadError::IncompleteSnapshot)? {
             sampled.push((node, child.clone()));
             // One extra valid row preserves `limited`; non-row objects do not consume the budget.
-            if limit.is_some_and(|n| sampled.len() > n) {
+            if sampled.len() > limit {
                 break;
             }
         }
     }
     let rows = sampled.len();
-    if body {
-        sampled.reverse();
-    }
+    sampled.reverse();
     for (mut node, child) in sampled {
         node.id = captured.snapshot.nodes.len();
         captured.snapshot.nodes.push(node);
         captured.objects.push(child);
         captured.children.push(Vec::new());
     }
-    captured.message_limit = limit.filter(|&n| rows > n);
+    captured.message_limit = (rows > limit).then_some(limit);
     if object::read_children(&captured.bus, &container, list)
         .await
         .map_err(|_| ReadError::IncompleteSnapshot)?
@@ -379,7 +335,14 @@ mod tests {
                 snapshot.nodes.push(row);
             }
             assert!(
-                draft::prepare(&snapshot, &ConversationTarget::Name { name: name.into() }).is_ok()
+                draft::prepare(
+                    &snapshot,
+                    &ConversationTarget::Name {
+                        name: name.into(),
+                        chat_type: None
+                    }
+                )
+                .is_ok()
             );
             snapshot.nodes[sidebar_id].state.visible = false;
             assert_eq!(

@@ -222,8 +222,10 @@ impl IntoResponse for ReadError {
             | Self::WindowChanged
             | Self::ActionOutcomeUnknown
             | Self::WechatNotLoggedIn
+            | Self::LoginSessionChanged
             | Self::AmbiguousTarget
             | Self::TargetNotVisible
+            | Self::SearchNotEmpty
             | Self::ConversationChanged
             | Self::ConversationNotOpened
             | Self::DraftNotEmpty

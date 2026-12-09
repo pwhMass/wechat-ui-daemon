@@ -73,7 +73,11 @@ pub(crate) fn editor(
     snapshot: &UiSnapshot,
     requested: &ConversationTarget,
 ) -> Result<Editor, ReadError> {
-    let selected = wechat::navigation::select(snapshot, requested)?;
+    let selected =
+        wechat::navigation::select(snapshot, requested).map_err(|error| match error {
+            ReadError::ConversationNotOpened => ReadError::DraftEditorUnavailable,
+            other => other,
+        })?;
     let conversation =
         wechat::navigation::verify_open(snapshot, &selected).map_err(|error| match error {
             ReadError::ConversationNotOpened => ReadError::DraftEditorUnavailable,
@@ -169,6 +173,7 @@ mod tests {
     fn target() -> ConversationTarget {
         ConversationTarget::Name {
             name: "示例好友".into(),
+            chat_type: None,
         }
     }
 

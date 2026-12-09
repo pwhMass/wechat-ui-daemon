@@ -31,12 +31,21 @@ impl ClipboardPaste {
         let (ready_tx, ready) = oneshot::channel();
         let (done_tx, transfer) = oneshot::channel();
         let context = telemetry::Context::current();
+        let operation = super::super::auth::Operation::current();
         let thread = std::thread::Builder::new()
             .name("wechat-media-clipboard".into())
             .spawn(move || {
                 context.sync_scope(|| {
                     let mut done = Some(done_tx);
-                    let result = serve(config, target, mime, bytes, &stopping, ready_tx, &mut done);
+                    let result = serve(
+                        config,
+                        target,
+                        (mime, bytes),
+                        &stopping,
+                        ready_tx,
+                        &mut done,
+                        operation,
+                    );
                     if let Some(done) = done {
                         let _ = done.send(result);
                     }
@@ -82,12 +91,13 @@ struct Transfer {
 fn serve(
     config: UiConfig,
     target: Target,
-    mime: &'static str,
-    bytes: Bytes,
+    payload: (&'static str, Bytes),
     stop: &AtomicBool,
     ready: oneshot::Sender<Result<Instant, ReadError>>,
     done: &mut Option<oneshot::Sender<Result<(), ReadError>>>,
+    operation: Option<super::super::auth::Operation>,
 ) -> Result<(), ReadError> {
+    let (mime, bytes) = payload;
     let desktop = match Desktop::connect(&config, &target) {
         Ok(desktop) => desktop,
         Err(error) => {
@@ -123,7 +133,15 @@ fn serve(
         .check()
         .map_err(unavailable)?;
     // 无论所有权是否已被其他程序取得，销毁自己的隐藏窗口均不会清空其他程序的剪贴板。
-    let result = own_and_paste(&desktop, owner, mime, &bytes, stop, ready, done);
+    let result = own_and_paste(
+        &desktop,
+        owner,
+        (mime, &bytes),
+        stop,
+        ready,
+        done,
+        operation,
+    );
     let _ = connection.destroy_window(owner);
     let _ = connection.flush();
     result
@@ -132,12 +150,13 @@ fn serve(
 fn own_and_paste(
     desktop: &Desktop,
     owner: Window,
-    mime: &str,
-    bytes: &[u8],
+    payload: (&str, &[u8]),
     stop: &AtomicBool,
     ready: oneshot::Sender<Result<Instant, ReadError>>,
     done: &mut Option<oneshot::Sender<Result<(), ReadError>>>,
+    operation: Option<super::super::auth::Operation>,
 ) -> Result<(), ReadError> {
+    let (mime, bytes) = payload;
     let connection = &desktop.connection;
     let clipboard = desktop.atom("CLIPBOARD")?;
     let targets = desktop.atom("TARGETS")?;
@@ -158,7 +177,7 @@ fn own_and_paste(
     {
         return Err(ReadError::X11Unavailable);
     }
-    let pasted = paste_shortcut(desktop, stop);
+    let pasted = paste_shortcut(desktop, stop, operation.as_ref());
     let _ = ready.send(pasted);
     pasted?;
     let started = Instant::now();
@@ -289,7 +308,11 @@ fn own_and_paste(
     Err(ReadError::AttachmentPrepareUnknown)
 }
 
-fn paste_shortcut(desktop: &Desktop, stop: &AtomicBool) -> Result<Instant, ReadError> {
+fn paste_shortcut(
+    desktop: &Desktop,
+    stop: &AtomicBool,
+    operation: Option<&super::super::auth::Operation>,
+) -> Result<Instant, ReadError> {
     let connection = &desktop.connection;
     let active = desktop.property32(desktop.root, "_NET_ACTIVE_WINDOW")?;
     let mask = u16::from(
@@ -331,6 +354,9 @@ fn paste_shortcut(desktop: &Desktop, stop: &AtomicBool) -> Result<Instant, ReadE
     let v = keycode(0x76)?;
     if stop.load(Ordering::Acquire) {
         return Err(ReadError::WindowChanged);
+    }
+    if let Some(operation) = operation {
+        operation.before(super::super::auth::Effect::Paste)?;
     }
     let at = Instant::now();
     // 始终成对排入按下和释放，即使其中一条返回错误也消费剩余确认，避免修饰键残留。

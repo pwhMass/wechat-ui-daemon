@@ -84,6 +84,10 @@ impl EventWatch {
                         Some(Ok(message))=> {
                             let header=message.header();
                             if header.interface().is_some_and(|i|i.as_str().starts_with("org.a11y.atspi.Event.") || i.as_str()=="org.a11y.atspi.Cache") {
+                                if login_hint(&message, &state, &root) { state.login_hint(); }
+                                if state.has_search_waiters() && search_update(&message) {
+                                    state.notify_search_update();
+                                }
                                 if changes_window(&message, &root) {
                                     if trace_enabled() {
                                         state.window_changed_from("atspi.window_structure", None, signal_cause(&message, &state));
@@ -137,6 +141,76 @@ impl EventWatch {
     }
 }
 
+// A hint revokes action leases immediately, but only the serial worker decides
+// whether the UI has actually logged out. Editor text and chat-row churn do not
+// add status queries to the successful read/write path.
+fn login_hint(message: &Message, state: &Invalidation, root: &ObjectRefOwned) -> bool {
+    let h = message.header();
+    let region = h.sender().zip(h.path()).map_or("unknown", |(s, p)| {
+        state.event_region(s.as_str(), p.as_str())
+    });
+    if h.interface()
+        .is_some_and(|i| i.as_str() == "org.a11y.atspi.Event.Window")
+    {
+        return (region == "window" && changes_window(message, root))
+            || (state.login.awaiting_main() && h.member().is_some_and(|m| m.as_str() == "Create"));
+    }
+    if !h
+        .interface()
+        .is_some_and(|i| i.as_str() == "org.a11y.atspi.Event.Object")
+    {
+        return false;
+    }
+    if h.member().is_some_and(|m| m.as_str() == "ChildrenChanged")
+        && h.path().is_some_and(|p| p.as_str() == root.path_as_str())
+    {
+        return kind_matches(message, |kind| {
+            kind == "remove" || (kind == "add" && state.login.awaiting_main())
+        });
+    }
+    if region == "unknown"
+        && state.login.awaiting_main()
+        && h.member().is_some_and(|m| m.as_str() == "StateChanged")
+    {
+        let body = message.body();
+        let appears = |kind: &str, value: i32| matches!(kind, "showing" | "visible") && value != 0;
+        return body
+            .deserialize::<EventBodyQtBorrowed<'_>>()
+            .map(|b| appears(b.kind, b.detail1))
+            .or_else(|_| {
+                body.deserialize::<EventBodyBorrowed<'_>>()
+                    .map(|b| appears(b.kind, b.detail1))
+            })
+            .unwrap_or(false);
+    }
+    if !matches!(region, "search" | "sidebar" | "window") {
+        return false;
+    }
+    match h.member().map(|m| m.as_str()) {
+        Some("PropertyChange") => kind_matches(message, |k| {
+            matches!(
+                k,
+                "accessible-name" | "accessible-parent" | "accessible-role"
+            )
+        }),
+        Some("StateChanged") => {
+            let body = message.body();
+            let matches = |kind: &str, value: i32| {
+                (matches!(kind, "showing" | "visible") && value == 0)
+                    || (kind == "defunct" && value != 0)
+            };
+            body.deserialize::<EventBodyQtBorrowed<'_>>()
+                .map(|b| matches(b.kind, b.detail1))
+                .or_else(|_| {
+                    body.deserialize::<EventBodyBorrowed<'_>>()
+                        .map(|b| matches(b.kind, b.detail1))
+                })
+                .unwrap_or(false)
+        }
+        _ => false,
+    }
+}
+
 // Only showing changes from known non-message controls are suppressed. Names,
 // structure, defunct states and all unknown/message sources remain conservative.
 fn invalidates_messages(message: &Message, state: &Invalidation) -> bool {
@@ -179,6 +253,27 @@ fn kind_matches(message: &Message, matches: impl Fn(&str) -> bool) -> bool {
                 .map(|b| matches(b.kind))
         })
         .unwrap_or(false)
+}
+
+// Result rows are reused and their membership is unknown before the first local
+// sample. Only while a search is active, coalesce these same-application hints.
+// Consumers must check the current query, grouping and live target themselves.
+fn search_update(message: &Message) -> bool {
+    let header = message.header();
+    if !header
+        .interface()
+        .is_some_and(|i| i.as_str() == "org.a11y.atspi.Event.Object")
+    {
+        return false;
+    }
+    match header.member().map(|m| m.as_str()) {
+        Some("PropertyChange") => kind_matches(message, |k| k == "accessible-name"),
+        Some("StateChanged") => {
+            kind_matches(message, |k| matches!(k, "showing" | "visible" | "busy"))
+        }
+        Some("ChildrenChanged" | "VisibleDataChanged" | "ModelChanged") => true,
+        _ => false,
+    }
 }
 
 fn changes_window(message: &Message, root: &ObjectRefOwned) -> bool {
@@ -278,6 +373,34 @@ mod tests {
     use atspi::events::{EventBodyOwned, EventBodyQtOwned};
 
     #[test]
+    fn search_hints_accept_result_changes_but_not_editor_text_or_focus_noise() {
+        for (member, kind, expected) in [
+            ("PropertyChange", "accessible-name", true),
+            ("StateChanged", "showing", true),
+            ("StateChanged", "busy", true),
+            ("ChildrenChanged", "add", true),
+            ("VisibleDataChanged", "", true),
+            ("ModelChanged", "", true),
+            ("TextChanged", "insert", false),
+            ("StateChanged", "enabled", false),
+            ("StateChanged", "focused", false),
+        ] {
+            let mut qt = EventBodyQtOwned::default();
+            qt.kind = kind.into();
+            let mut standard = EventBodyOwned::default();
+            standard.kind = kind.into();
+            let signal =
+                || Message::signal("/result", "org.a11y.atspi.Event.Object", member).unwrap();
+            for message in [
+                signal().build(&qt).unwrap(),
+                signal().build(&standard).unwrap(),
+            ] {
+                assert_eq!(search_update(&message), expected, "{member} {kind}");
+            }
+        }
+    }
+
+    #[test]
     fn showing_filter_is_limited_to_known_non_message_controls() {
         for region in [
             "other_button",
@@ -343,6 +466,91 @@ mod tests {
                     .unwrap();
             assert!(invalidates_messages(&malformed, &state));
         }
+    }
+
+    #[test]
+    fn login_hints_ignore_text_rows_and_transient_popup_creation() {
+        let root = ObjectRefOwned::from_static_str_unchecked(":1.5", "/app");
+        let state = Invalidation::default();
+        state.login.observe(crate::login::LoginState::LoggedIn, 0);
+        state.bind_regions(
+            [
+                ("/window", "window"),
+                ("/search", "search"),
+                ("/sidebar", "sidebar"),
+                ("/row", "sidebar_row"),
+                ("/editor", "editor"),
+            ]
+            .into_iter()
+            .map(|(p, r)| ((":1.5".into(), p.into()), r))
+            .collect(),
+        );
+        for (path, interface, member, kind, value, expected) in [
+            ("/editor", "Object", "TextChanged", "delete", 30, false),
+            (
+                "/row",
+                "Object",
+                "PropertyChange",
+                "accessible-name",
+                0,
+                false,
+            ),
+            ("/search", "Object", "StateChanged", "focused", 1, false),
+            ("/search", "Object", "StateChanged", "visible", 0, true),
+            ("/sidebar", "Object", "StateChanged", "defunct", 1, true),
+            ("/window", "Window", "Resize", "", 0, true),
+            ("/popup", "Window", "Create", "", 0, false),
+            ("/app", "Object", "ChildrenChanged", "add", 0, false),
+            ("/app", "Object", "ChildrenChanged", "remove", 0, true),
+        ] {
+            let mut qt = EventBodyQtOwned::default();
+            qt.kind = kind.into();
+            qt.detail1 = value;
+            let mut standard = EventBodyOwned::default();
+            standard.kind = kind.into();
+            standard.detail1 = value;
+            let signal = || {
+                Message::signal(path, format!("org.a11y.atspi.Event.{interface}"), member)
+                    .unwrap()
+                    .sender(":1.5")
+                    .unwrap()
+            };
+            for m in [
+                signal().build(&qt).unwrap(),
+                signal().build(&standard).unwrap(),
+            ] {
+                assert_eq!(
+                    login_hint(&m, &state, &root),
+                    expected,
+                    "{path} {member} {kind}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn newly_shown_controls_can_recover_after_old_login_bindings_are_gone() {
+        let root = ObjectRefOwned::from_static_str_unchecked(":1.5", "/app");
+        let state = Invalidation::default();
+        state
+            .login
+            .observe(crate::login::LoginState::LoginRequired, 0);
+        let mut body = EventBodyQtOwned::default();
+        body.kind = "showing".into();
+        body.detail1 = 1;
+        let message = Message::signal(
+            "/new_control",
+            "org.a11y.atspi.Event.Object",
+            "StateChanged",
+        )
+        .unwrap()
+        .sender(":1.5")
+        .unwrap()
+        .build(&body)
+        .unwrap();
+        assert!(login_hint(&message, &state, &root));
+        state.login.observe(crate::login::LoginState::LoggedIn, 0);
+        assert!(!login_hint(&message, &state, &root));
     }
 
     #[test]

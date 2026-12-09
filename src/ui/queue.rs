@@ -41,6 +41,32 @@ enum Request {
 }
 
 impl Request {
+    fn business(&self) -> bool {
+        matches!(
+            self,
+            Self::Current(..)
+                | Self::Read(..)
+                | Self::Draft(..)
+                | Self::Send(..)
+                | Self::Image(..)
+                | Self::File(..)
+        )
+    }
+    fn reject(self, error: ReadError, completion: Completion) {
+        match self {
+            Self::Current(_, r) | Self::Read(_, r) => finish(r, Err(error), completion),
+            Self::Snapshot(r) => finish(r, Err(error), completion),
+            Self::Status(r) => finish(r, Err(error), completion),
+            Self::Qr(r) => finish(r, Err(error), completion),
+            Self::Login(_, r) => finish(r, Err(error), completion),
+            Self::Draft(_, r) => finish(r, Err(error), completion),
+            Self::Send(_, r) => finish(r, Err(error), completion),
+            Self::Image(_, r) => finish(r, Err(error), completion),
+            Self::File(_, r) => finish(r, Err(error), completion),
+            #[cfg(test)]
+            Self::Gate(_, _, r) => finish(r, Err(error), completion),
+        }
+    }
     fn operation(&self) -> &'static str {
         match self {
             Self::Current(..) => "current",
@@ -79,6 +105,7 @@ struct Queued {
     request: Request,
     context: Context,
     enqueued: Instant,
+    generation: u64,
 }
 
 struct Completion {
@@ -118,9 +145,39 @@ fn finish<T>(reply: Reply<T>, result: Result<T, ReadError>, mut completion: Comp
     );
 }
 
+async fn refresh_login(config: &Backend) -> Result<(), ReadError> {
+    #[cfg(target_os = "linux")]
+    {
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            config.session.lock().await.refresh_login().await
+        })
+        .await
+        .unwrap_or(Err(ReadError::CaptureTimedOut))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = config;
+        Ok(())
+    }
+}
+async fn finish_business<T>(
+    config: &Backend,
+    operation: &super::auth::Operation,
+    reply: Reply<T>,
+    result: Result<T, ReadError>,
+    completion: Completion,
+) {
+    // Only a dirty/unknown login observation needs I/O. Effects are tracked even
+    // when logging is off, so a logout never downgrades an uncertain send.
+    let _ = refresh_login(config).await;
+    let result = operation.finish(result, completion.operation);
+    finish(reply, result, completion);
+}
+
 #[derive(Clone)]
 pub struct UiService {
     sender: mpsc::Sender<Queued>,
+    login: std::sync::Arc<super::auth::LoginSession>,
 }
 
 impl UiService {
@@ -146,8 +203,10 @@ impl UiService {
     fn start_worker(config: UiConfig, reuse_index: bool, auto_intro: bool) -> Self {
         // 只克隆 sender，不创建新 worker；所有 HTTP 调用共享同一个串行执行者。
         let (sender, mut receiver) = mpsc::channel::<Queued>(8);
+        let login = std::sync::Arc::<super::auth::LoginSession>::default();
+        let worker_login = login.clone();
         tokio::spawn(async move {
-            let config = Backend::new(config, reuse_index);
+            let config = Backend::with_login(config, reuse_index, worker_login);
             #[cfg(target_os = "linux")]
             let startup = if auto_intro {
                 let signal = std::sync::Arc::new(super::startup::Startup::new());
@@ -183,6 +242,12 @@ impl UiService {
                         }
                         continue;
                     },
+                    () = config.login.notified() => {
+                        if let Err(error) = refresh_login(&config).await {
+                            tracing::debug!(code=error.code(), "login hint could not yet be classified");
+                        }
+                        continue;
+                    },
                     queued = receiver.recv() => queued,
                 };
                 #[cfg(not(target_os = "linux"))]
@@ -191,6 +256,7 @@ impl UiService {
                     request,
                     context,
                     enqueued,
+                    generation,
                 }) = queued
                 else {
                     break;
@@ -212,65 +278,94 @@ impl UiService {
                 // 再取下一条命令，避免遗留点击与后续操作交叉。
                 context
                     .scope(async {
-                        match request {
-                            Request::Current(limit, reply) => {
-                                let result = match read_capture(&config, limit).await {
-                                    Ok(snapshot) => {
-                                        telemetry::measure_sync("parse_messages", || {
-                                            wechat::read_current(&snapshot, limit)
-                                        })
-                                    }
-                                    Err(e) => Err(e),
-                                };
-                                finish(reply, result, completion)
-                            }
-                            #[cfg(test)]
-                            Request::Gate(entered, release, reply) => {
-                                let _ = entered.send(());
-                                let _ = release.await;
-                                finish(reply, Ok(()), completion)
-                            }
-                            Request::Snapshot(reply) => {
-                                finish(reply, capture(&config).await, completion)
-                            }
-                            Request::Status(reply) => {
-                                finish(reply, read_status(&config).await, completion)
-                            }
-                            Request::Qr(reply) => finish(reply, read_qr(&config).await, completion),
-                            Request::Login(method, reply) => {
-                                finish(reply, start_login(&config, method).await, completion)
-                            }
-                            Request::Read(request, reply) => {
-                                finish(reply, read_target(&config, request).await, completion)
-                            }
-                            Request::Draft(request, reply) => finish(
-                                reply,
-                                prepare_draft(&config, request)
-                                    .await
-                                    .map(|draft| draft.result),
-                                completion,
-                            ),
-                            Request::Send(request, reply) => {
-                                // 发送的多阶段 Future 单独分配，避免撑大整个队列任务的栈帧。
-                                let result = Box::pin(send_message(&config, request)).await;
-                                finish(reply, result, completion)
-                            }
-                            Request::Image(request, reply) => {
-                                let result = Box::pin(send_image(&config, request)).await;
-                                finish(reply, result, completion)
-                            }
-                            Request::File(request, reply) => {
-                                let result = Box::pin(send_file(&config, request)).await;
-                                finish(reply, result, completion)
+                        let business = request.business();
+                        let operation = super::auth::Operation::new(
+                            &config.login,
+                            generation,
+                            business && cfg!(target_os = "linux"),
+                        );
+                        if business && cfg!(target_os = "linux") {
+                            let checked = match refresh_login(&config).await {
+                                Ok(()) => operation.check(),
+                                Err(error) => Err(error),
+                            };
+                            if let Err(error) = checked {
+                                request.reject(error, completion);
+                                return;
                             }
                         }
+                        let work = async {
+                            match request {
+                                Request::Current(limit, reply) => {
+                                    let result = match read_capture(&config, limit).await {
+                                        Ok(snapshot) => {
+                                            telemetry::measure_sync("parse_messages", || {
+                                                wechat::read_current(&snapshot, limit)
+                                            })
+                                        }
+                                        Err(e) => Err(e),
+                                    };
+                                    finish_business(&config, &operation, reply, result, completion)
+                                        .await
+                                }
+                                #[cfg(test)]
+                                Request::Gate(entered, release, reply) => {
+                                    let _ = entered.send(());
+                                    let _ = release.await;
+                                    finish(reply, Ok(()), completion)
+                                }
+                                Request::Snapshot(reply) => {
+                                    finish(reply, capture(&config).await, completion)
+                                }
+                                Request::Status(reply) => {
+                                    finish(reply, read_status(&config).await, completion)
+                                }
+                                Request::Qr(reply) => {
+                                    finish(reply, read_qr(&config).await, completion)
+                                }
+                                Request::Login(method, reply) => {
+                                    finish(reply, start_login(&config, method).await, completion)
+                                }
+                                Request::Read(request, reply) => {
+                                    let result = read_target(&config, request).await;
+                                    finish_business(&config, &operation, reply, result, completion)
+                                        .await
+                                }
+                                Request::Draft(request, reply) => {
+                                    let result = prepare_draft(&config, request)
+                                        .await
+                                        .map(|draft| draft.result);
+                                    finish_business(&config, &operation, reply, result, completion)
+                                        .await
+                                }
+                                Request::Send(request, reply) => {
+                                    // 发送的多阶段 Future 单独分配，避免撑大整个队列任务的栈帧。
+                                    let result = Box::pin(send_message(&config, request)).await;
+                                    finish_business(&config, &operation, reply, result, completion)
+                                        .await
+                                }
+                                Request::Image(request, reply) => {
+                                    let result = Box::pin(send_image(&config, request)).await;
+                                    finish_business(&config, &operation, reply, result, completion)
+                                        .await
+                                }
+                                Request::File(request, reply) => {
+                                    let result = Box::pin(send_file(&config, request)).await;
+                                    finish_business(&config, &operation, reply, result, completion)
+                                        .await
+                                }
+                            }
+                        };
+                        // Linux accessibility futures are large in debug builds. Keep the
+                        // per-command state on the heap rather than inflating the worker stack.
+                        operation.scope(Box::pin(work)).await;
                     })
                     .await;
             }
             #[cfg(target_os = "linux")]
             config.session.lock().await.shutdown().await;
         });
-        Self { sender }
+        Self { sender, login }
     }
     async fn dispatch<T>(&self, make: impl FnOnce(Reply<T>) -> Request) -> Result<T, ReadError> {
         let (reply, receiver) = oneshot::channel();
@@ -281,6 +376,7 @@ impl UiService {
                 request: make(reply),
                 context: context.clone(),
                 enqueued: Instant::now(),
+                generation: self.login.generation(),
             })
             .map_err(|error| match error {
                 mpsc::error::TrySendError::Full(_) => {
@@ -335,6 +431,41 @@ impl UiService {
 mod queue_tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn pending_business_request_cannot_cross_a_relogin() {
+        use crate::login::LoginState;
+        let ui = UiService::start(UiConfig::default());
+        ui.login.observe(LoginState::LoggedIn, 0);
+        let (entered, ready) = oneshot::channel();
+        let (release, gate) = oneshot::channel();
+        let copy = ui.clone();
+        let running = tokio::spawn(async move {
+            copy.dispatch(|reply| Request::Gate(entered, gate, reply))
+                .await
+        });
+        ready.await.unwrap();
+        let (reply, response) = oneshot::channel();
+        ui.sender
+            .try_send(Queued {
+                request: Request::Current(10, reply),
+                context: Context::current(),
+                enqueued: Instant::now(),
+                generation: ui.login.generation(),
+            })
+            .ok()
+            .unwrap();
+        ui.login.observe(LoginState::LoginRequired, 0);
+        ui.login.observe(LoginState::LoggedIn, 0);
+        release.send(()).unwrap();
+        running.await.unwrap().unwrap();
+        // No WeChat process or D-Bus is needed: rejection precedes UI access.
+        assert!(matches!(
+            response.await.unwrap(),
+            Err(ReadError::LoginSessionChanged)
+        ));
+    }
+
     #[tokio::test]
     async fn full_queue_rejects_and_canceled_pending_commands_never_start() {
         let ui = UiService::start(UiConfig::default());
@@ -357,6 +488,7 @@ mod queue_tests {
                     request: Request::Gate(entered, gate, reply),
                     context: Context::current(),
                     enqueued: Instant::now(),
+                    generation: ui.login.generation(),
                 })
                 .ok()
                 .unwrap();
@@ -393,6 +525,7 @@ mod queue_tests {
                 request: Request::Gate(next_entered, next_gate, reply),
                 context: Context::current(),
                 enqueued: Instant::now(),
+                generation: ui.login.generation(),
             })
             .ok()
             .unwrap();

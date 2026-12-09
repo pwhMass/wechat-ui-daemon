@@ -33,6 +33,7 @@ pub(super) async fn capture(config: &Backend) -> Result<UiSnapshot, ReadError> {
 #[derive(Clone, Copy)]
 enum CaptureKind {
     Full,
+    #[cfg(target_os = "linux")]
     Navigation,
     #[cfg(target_os = "linux")]
     Controls(&'static str),
@@ -90,8 +91,12 @@ pub(super) async fn read_capture(config: &Backend, limit: usize) -> Result<UiSna
 enum XAction {
     Focus,
     Click,
+    #[cfg(target_os = "linux")]
     NavigateFocus,
-    NavigateClick,
+    #[cfg(target_os = "linux")]
+    NavigateClick {
+        popup: crate::model::Rect,
+    },
     SendFocus {
         #[cfg(target_os = "linux")]
         focused: Arc<OnceLock<x11::FocusedWindow>>,
@@ -111,7 +116,7 @@ impl XAction {
         matches!(
             self,
             Self::NavigateFocus
-                | Self::NavigateClick
+                | Self::NavigateClick { .. }
                 | Self::SendFocus { .. }
                 | Self::SendClick { .. }
         )
@@ -120,7 +125,7 @@ impl XAction {
     fn invalidate_before(&self, session: &mut accessibility::Session) {
         match self {
             Self::NavigateFocus | Self::SendFocus { .. } => {}
-            Self::NavigateClick | Self::SendClick { .. } => session.invalidate_messages(),
+            Self::NavigateClick { .. } | Self::SendClick { .. } => session.invalidate_messages(),
             _ => session.invalidate(),
         }
     }
@@ -131,12 +136,16 @@ async fn x_action(config: &Backend, target: Target, action: XAction) -> Result<V
     {
         let bound_config = {
             let mut session = config.session.lock().await;
+            if matches!(&action, XAction::SendClick { .. }) {
+                session.refresh_login().await?;
+            }
             action.invalidate_before(&mut session);
             session.bound_config()
         };
         // X11 是阻塞 I/O，放到阻塞线程运行；每条连接自行限制 I/O 总时长。
         // 不能用外层 timeout 丢弃 JoinHandle：阻塞任务不会因此停止，延迟点击仍可能发生。
         let context = Context::current();
+        let operation = super::auth::Operation::current();
         let queued = Instant::now();
         let keeps_write_index = action.keeps_write_index();
         let result = tokio::task::spawn_blocking(move || {
@@ -147,7 +156,7 @@ async fn x_action(config: &Backend, target: Target, action: XAction) -> Result<V
                         XAction::Focus | XAction::SendFocus { .. } => "x11_focus",
                         XAction::Click | XAction::SendClick { .. } => "x11_click",
                         XAction::NavigateFocus => "navigation_focus",
-                        XAction::NavigateClick => "navigation_click",
+                        XAction::NavigateClick { .. } => "navigation_click",
                         XAction::Qr => "qr_pixels",
                     },
                     || match &action {
@@ -160,7 +169,10 @@ async fn x_action(config: &Backend, target: Target, action: XAction) -> Result<V
                                 Vec::new()
                             })
                         }
-                        XAction::Click | XAction::NavigateClick | XAction::SendClick { .. } => {
+                        XAction::NavigateClick { popup } => {
+                            x11::click_search(&bound_config, &target, *popup).map(|_| Vec::new())
+                        }
+                        XAction::Click | XAction::SendClick { .. } => {
                             // 文件传输助手实测文字发送可零延迟释放。导航和登录继续留 20 ms。
                             let (release_delay_ms, pressed_at, window) = match &action {
                                 XAction::SendClick { pressed_at, window } => {
@@ -181,6 +193,9 @@ async fn x_action(config: &Backend, target: Target, action: XAction) -> Result<V
                                         return Err(ReadError::WindowChanged);
                                     }
                                     if let Some(pressed_at) = pressed_at {
+                                        if let Some(op) = &operation {
+                                            op.before(super::auth::Effect::Send)?;
+                                        }
                                         telemetry::send_click_attempted();
                                         let _ = pressed_at.set(Instant::now());
                                     }

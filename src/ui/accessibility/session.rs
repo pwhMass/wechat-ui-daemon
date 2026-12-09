@@ -26,12 +26,14 @@ mod draft_access;
 mod events;
 mod intro_access;
 mod messages;
+mod search_access;
 mod send_access;
 mod status;
 mod title;
 
 pub(in crate::ui) use checkpoints::CheckedWindow;
 pub(in crate::ui) use draft_access::DraftAccess;
+pub(in crate::ui) use search_access::SearchAccess;
 pub(in crate::ui) use send_access::{SendAccess, SendEditor};
 
 #[cfg(test)]
@@ -59,14 +61,48 @@ pub(in crate::ui) struct Session {
     generation: u64,
     revision: u64,
     status: status::StatusRegion,
+    login: Arc<crate::ui::auth::LoginSession>,
+    search: search_access::SearchRegion,
 }
 
 impl Session {
+    fn observe_login(&mut self, state: crate::login::LoginState, revision: u64) {
+        if self.login.observe(state, revision) {
+            self.status.clear();
+            self.messages.clear();
+            self.write_index = None;
+            self.search = search_access::SearchRegion::default();
+            if let Some(c) = &self.connected {
+                c.invalidation.clear_bindings();
+                c.invalidation.event_waiters_stopped();
+            }
+            tracing::info!(
+                generation = self.login.generation(),
+                ?state,
+                "login session boundary observed"
+            );
+        }
+    }
+    pub(in crate::ui) async fn refresh_login(&mut self) -> Result<(), ReadError> {
+        if self.login.needs_check() {
+            self.login_status().await?;
+        }
+        Ok(())
+    }
+
     pub(in crate::ui) fn bound_config(&self) -> UiConfig {
         self.config.clone()
     }
+    #[cfg(test)]
     pub(in crate::ui) fn new(config: UiConfig) -> Self {
+        Self::with_login(config, Arc::default())
+    }
+    pub(in crate::ui) fn with_login(
+        config: UiConfig,
+        login: Arc<crate::ui::auth::LoginSession>,
+    ) -> Self {
         Self {
+            login,
             startup: None,
             config,
             connected: None,
@@ -75,6 +111,7 @@ impl Session {
             generation: 0,
             revision: 0,
             status: status::StatusRegion::default(),
+            search: search_access::SearchRegion::default(),
         }
     }
 
@@ -83,6 +120,7 @@ impl Session {
     }
 
     pub(in crate::ui) fn invalidate(&mut self) {
+        self.search.confirmed_target = None;
         self.write_index = None;
         self.invalidate_messages();
     }
@@ -120,7 +158,10 @@ impl Session {
             if !owner_ok
                 || (!c.invalidation.healthy() && c.opened.elapsed() > Duration::from_secs(1))
             {
+                self.login.hint();
+                c.invalidation.event_waiters_stopped();
                 self.status.clear();
+                self.search = search_access::SearchRegion::default();
                 self.connected = None;
                 self.messages.clear();
                 self.write_index = None;
@@ -128,7 +169,10 @@ impl Session {
         }
         if self.connected.is_none() {
             let (bus, root, _) = super::connection::connect_root(&self.config).await?;
-            let invalidation = Arc::new(Invalidation::with_startup(self.startup.clone()));
+            let invalidation = Arc::new(Invalidation::with_startup(
+                self.startup.clone(),
+                self.login.clone(),
+            ));
             let events = events::EventWatch::start(&bus, &root, invalidation.clone())
                 .await
                 .ok();
@@ -164,11 +208,13 @@ impl Session {
         &mut self,
     ) -> Result<crate::login::LoginStatus, ReadError> {
         self.ensure().await?;
+        let login_before = self.login.revision();
         if let Some(status) = self.status.checked().await {
+            self.observe_login(status.state, login_before);
             return Ok(status);
         }
         let snapshot = self
-            .capture_connected(Scope::Full, "status_unverified")
+            .capture_connected(Scope::Navigation, "status_unverified")
             .await?;
         Ok(crate::login::status(&snapshot))
     }
@@ -193,6 +239,24 @@ impl Session {
             .await
     }
 
+    pub(in crate::ui) async fn search_access(&mut self) -> Result<SearchAccess, ReadError> {
+        self.ensure().await?;
+        if self.write_index.is_none() {
+            self.capture_connected(Scope::Navigation, "search_locator_missing")
+                .await?;
+        }
+        SearchAccess::new(
+            self.write_index
+                .as_ref()
+                .ok_or(ReadError::IncompleteSnapshot)?,
+            &self.connected.as_ref().unwrap().invalidation,
+        )
+    }
+
+    pub(in crate::ui) fn search_finished(&mut self, target: Option<wechat::ConversationTarget>) {
+        self.search.confirmed_target = target;
+    }
+
     async fn capture_connected(
         &mut self,
         scope: Scope,
@@ -206,6 +270,7 @@ impl Session {
         // 采集前后的版本来自同一连接。这里不再重新发现应用或更换监听器。
         let c = self.connected.as_ref().unwrap();
         let before = c.invalidation.version();
+        let login_before = self.login.revision();
         let reason = if c.discovered {
             reason
         } else if self.generation == 1 {
@@ -243,7 +308,7 @@ impl Session {
                         .ok();
             }
         }
-        Ok(self.record_capture(captured, scope, mode, before, start))
+        Ok(self.record_capture(captured, scope, mode, before, login_before, start))
     }
 
     async fn refresh_or_capture(
@@ -255,6 +320,7 @@ impl Session {
         let c = self.connected.as_ref().unwrap();
         let started = Instant::now();
         let before = c.invalidation.version();
+        let login_before = self.login.revision();
         let fallback_reason = if let Some(seed) = &self.write_index
             && c.invalidation.healthy()
         {
@@ -271,7 +337,14 @@ impl Session {
                     if c.invalidation.healthy()
                         && wechat::current_conversation(&captured.snapshot).is_ok() =>
                 {
-                    return Ok(self.record_capture(captured, scope, mode, before, started));
+                    return Ok(self.record_capture(
+                        captured,
+                        scope,
+                        mode,
+                        before,
+                        login_before,
+                        started,
+                    ));
                 }
                 // 标题与输入框尚在更新时，保留原定位，交给导航的下一轮观察。
                 Err(ReadError::ConversationNotOpened) if scope == Scope::Navigation => {
@@ -294,12 +367,15 @@ impl Session {
         scope: Scope,
         mode: &'static str,
         before: u64,
+        login_before: u64,
         started: Instant,
     ) -> UiSnapshot {
+        let login = crate::login::status(&captured.snapshot).state;
+        self.observe_login(login, login_before);
         let c = self.connected.as_mut().unwrap();
         let mut output = captured.snapshot.clone();
         let complete = !output.truncated && output.issues.is_empty();
-        if complete {
+        if complete && login == crate::login::LoginState::LoggedIn && !self.login.needs_check() {
             self.status
                 .remember(&captured, c.invalidation.window_revision());
             if let Ok(chat) = wechat::current_conversation(&captured.snapshot) {
@@ -324,7 +400,11 @@ impl Session {
                     c.invalidation.version(),
                 );
             }
-            if complete && before == c.invalidation.version() {
+            if complete
+                && login == crate::login::LoginState::LoggedIn
+                && !self.login.needs_check()
+                && before == c.invalidation.version()
+            {
                 self.messages.record(captured, before, started);
             } else {
                 self.messages.clear();
@@ -368,8 +448,8 @@ impl Session {
         }
     }
 
-    /// File Transfer has an unambiguous built-in target. Named targets still need
-    /// live sidebar uniqueness checks because different chats can share a name.
+    /// File Transfer has an unambiguous built-in target. Named reads use search
+    /// to check current local result ambiguity before opening a conversation.
     pub(in crate::ui) async fn read_if_current(
         &mut self,
         target: &wechat::ConversationTarget,
@@ -418,7 +498,14 @@ impl Session {
         &mut self,
         requested: &wechat::ConversationTarget,
     ) -> Result<Option<DraftAccess>, ReadError> {
+        self.refresh_login().await?;
         self.ensure().await?;
+        // A matching editor title alone does not establish named-target uniqueness.
+        // After one successful search, serial commands may reuse that binding;
+        // DraftAccess still reads the live editor name before writing.
+        if self.search.requires_search(requested) {
+            return Ok(None);
+        }
         let c = self.connected.as_ref().unwrap();
         // 写入定位不按年龄过期。打开访问上下文时会重新核对窗口、会话和编辑框。
         if let Some(captured) = &self.write_index
@@ -451,7 +538,15 @@ impl Session {
         .await
     }
 
+    pub(in crate::ui) fn target_requires_search(
+        &self,
+        target: &wechat::ConversationTarget,
+    ) -> bool {
+        self.search.requires_search(target)
+    }
+
     pub(in crate::ui) async fn send_access(&mut self) -> Result<SendAccess, ReadError> {
+        self.refresh_login().await?;
         self.ensure().await?;
         if let Ok(access) = self.current_send_access() {
             return Ok(access);
@@ -491,7 +586,7 @@ impl Session {
             .write_index
             .as_ref()
             .ok_or(ReadError::SendControlUnavailable)?;
-        SendEditor::new(index, &self.config, editor)
+        SendEditor::new(index, &self.config, editor, self.login.lease())
     }
 
     pub(in crate::ui) fn current_send_access(&self) -> Result<SendAccess, ReadError> {
@@ -514,6 +609,7 @@ impl Session {
     }
 
     pub(in crate::ui) async fn shutdown(&mut self) {
+        self.search = search_access::SearchRegion::default();
         self.status.clear();
         self.messages.clear();
         self.write_index = None;
@@ -528,6 +624,27 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn confirmed_login_boundaries_discard_the_previous_search_binding() {
+        use crate::login::LoginState;
+        let mut session = Session::new(UiConfig::default());
+        session.observe_login(LoginState::LoggedIn, 0);
+        let target = wechat::ConversationTarget::Name {
+            name: "test".into(),
+            chat_type: None,
+        };
+        session.search_finished(Some(target.clone()));
+        let generation = session.login.generation();
+        session.observe_login(LoginState::Unknown, 0);
+        assert!(!session.target_requires_search(&target));
+        session.observe_login(LoginState::LoginRequired, 0);
+        assert!(session.target_requires_search(&target));
+        assert_ne!(session.login.generation(), generation);
+        session.observe_login(LoginState::LoggedIn, 0);
+        assert!(session.target_requires_search(&target));
+        assert!(session.write_index.is_none());
+    }
+
     #[test]
     fn revision_ttl_and_listener_health_all_gate_reuse() {
         assert!(cache_usable(Duration::from_millis(1), 1, 1, true));

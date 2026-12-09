@@ -22,6 +22,7 @@ pub(in crate::ui) struct DraftAccess {
     editor_id: usize,
     expected: Editor,
     checked_window: CheckedWindow,
+    login: crate::ui::auth::Lease,
 }
 
 impl DraftAccess {
@@ -40,12 +41,18 @@ impl DraftAccess {
         invalidation: Arc<Invalidation>,
         geometry: Option<&GeometryWatch>,
     ) -> Result<Option<Self>, ReadError> {
+        let login = invalidation.login.lease();
+        login.check()?;
         let editor_id = wechat::current_conversation(&captured.snapshot)?.editor.id;
         let mut captured = captured;
         let revision = invalidation.window_revision();
         let x11_window = geometry.map(GeometryWatch::last_window);
         let (window_ids, window_state) = refresh(&mut captured, editor_id, false).await?;
-        let selected = wechat::navigation::select(&captured.snapshot, requested)?;
+        let selected = match wechat::navigation::select(&captured.snapshot, requested) {
+            Ok(selected) => selected,
+            Err(ReadError::ConversationNotOpened) => return Ok(None),
+            Err(error) => return Err(error),
+        };
         let conversation = match wechat::navigation::verify_open(&captured.snapshot, &selected) {
             Ok(conversation) => conversation,
             Err(ReadError::ConversationNotOpened) => return Ok(None),
@@ -55,16 +62,19 @@ impl DraftAccess {
             draft::editor_in_open_conversation(captured.snapshot.pid, &selected, conversation)?;
         let checked_window =
             CheckedWindow::new(&captured, window_ids, window_state, revision, x11_window);
+        login.check()?;
         Ok(Some(Self {
             captured,
             config,
             editor_id,
             expected,
             checked_window,
+            login,
         }))
     }
 
     pub(in crate::ui) async fn write(&self, text: &str) -> Result<(), ReadError> {
+        self.login.check()?;
         // open 只验证定位和输入框状态。是否为空由紧邻设置的 CharacterCount 决定。
         write_empty_editor(
             &self.captured.bus,
@@ -81,10 +91,22 @@ impl DraftAccess {
         requested: &ConversationTarget,
         text: &str,
     ) -> Result<DraftResult, ReadError> {
+        self.login
+            .check()
+            .map_err(|_| ReadError::DraftOutcomeUnknown)?;
         if let Ok(result) = self.verify_editor(text).await {
+            self.login
+                .check()
+                .map_err(|_| ReadError::DraftOutcomeUnknown)?;
             return Ok(result);
         }
+        self.login
+            .check()
+            .map_err(|_| ReadError::DraftOutcomeUnknown)?;
         refresh(&mut self.captured, self.editor_id, true).await?;
+        self.login
+            .check()
+            .map_err(|_| ReadError::DraftOutcomeUnknown)?;
         draft::verify(&self.captured.snapshot, requested, text)
     }
 

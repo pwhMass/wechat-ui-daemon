@@ -69,6 +69,16 @@ async fn image_upload_validates_before_ui_and_diagnostic_routes_stay_read_only()
             StatusCode::BAD_REQUEST,
         ),
         (
+            "kind=name&name=example&chat_type=friend",
+            encoded(ImageFormat::Png),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "kind=file_transfer&chat_type=contact",
+            encoded(ImageFormat::Png),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
             "kind=file_transfer&other=1",
             encoded(ImageFormat::Png),
             StatusCode::BAD_REQUEST,
@@ -115,7 +125,12 @@ async fn image_upload_validates_before_ui_and_diagnostic_routes_stay_read_only()
 #[tokio::test]
 async fn valid_upload_reaches_the_queue_for_both_target_types() {
     let app = http::router(UiService::start(UiConfig::default()));
-    for query in ["kind=file_transfer", "kind=name&name=example"] {
+    for query in [
+        "kind=file_transfer",
+        "kind=name&name=example",
+        "kind=name&name=example&chat_type=contact",
+        "kind=name&name=example&chat_type=group",
+    ] {
         let response = app
             .clone()
             .oneshot(

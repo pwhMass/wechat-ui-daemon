@@ -68,6 +68,8 @@ async fn invalid_uploads_never_reach_ui_and_chunked_limit_is_enforced() {
         "kind=file_transfer&filename=a%2Fb",
         "kind=file_transfer&filename=a&other=1",
         "kind=name&name=&filename=a",
+        "kind=name&name=example&chat_type=friend&filename=a.txt",
+        "kind=file_transfer&chat_type=contact&filename=a.txt",
         "kind=file_transfer&name=unexpected&filename=a",
     ] {
         let response = app
@@ -119,6 +121,8 @@ async fn valid_uploads_enter_the_shared_queue_for_both_targets() {
     for query in [
         "kind=file_transfer&filename=%E6%B5%8B%E8%AF%95%20%231%3F.txt",
         "kind=name&name=example&filename=a.txt",
+        "kind=name&name=example&chat_type=contact&filename=a.txt",
+        "kind=name&name=example&chat_type=group&filename=a.txt",
     ] {
         let response = app
             .clone()
