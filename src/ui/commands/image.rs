@@ -31,18 +31,30 @@ async fn send_linux(config: &Backend, request: ImageRequest) -> Result<ImageResu
     };
 
     telemetry::measure("send_image", async {
-        let mut access = config.session.lock().await.send_access().await?;
-        let prepared =
-            telemetry::measure("image_prepare", access.prepare_image(&request.target)).await;
-        let (editor, revision) = match prepared {
+        let prepared: Result<_, ReadError> = async {
+            let access = config.session.lock().await.send_access().await?;
+            let prepared =
+                telemetry::measure("image_prepare", access.prepare_image(&request.target)).await?;
+            Ok(prepared.map(|(editor, revision)| (access, editor, revision)))
+        }
+        .await;
+        let (access, editor, revision) = match prepared {
             Ok(Some(prepared)) => prepared,
-            Ok(None) | Err(ReadError::ConversationChanged | ReadError::IncompleteSnapshot) => {
+            Ok(None)
+            | Err(
+                ReadError::NoCurrentConversation
+                | ReadError::ConversationChanged
+                | ReadError::IncompleteSnapshot,
+            ) => {
+                // 刚登录时可能还没打开任何聊天，连 SendAccess 都无法建立。
+                // 此处尚未粘贴，可以先导航；粘贴后的错误不经过这条重试路径。
                 open_target(config, &request.target).await?;
-                access = config.session.lock().await.send_access().await?;
-                access
+                let access = config.session.lock().await.send_access().await?;
+                let (editor, revision) = access
                     .prepare_image(&request.target)
                     .await?
-                    .ok_or(ReadError::ConversationNotOpened)?
+                    .ok_or(ReadError::ConversationNotOpened)?;
+                (access, editor, revision)
             }
             Err(error) => return Err(error),
         };
