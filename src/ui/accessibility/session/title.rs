@@ -24,56 +24,66 @@ pub(super) async fn refresh(
     }
     // Keep the uncommon subtree walker out of every caller's inline future.
     Box::pin(telemetry::measure("repair_chat_title", async {
-        let mut ancestor = captured.snapshot.nodes[title].parent;
-        for _ in 0..4 {
-            let Some(id) = ancestor else { break };
-            let old = &captured.snapshot.nodes[id];
-            // Never expand the chat pane, lists or the whole window to repair a label.
-            if ["application", "frame", "list", "text"].contains(&old.role.as_str())
-                || captured.snapshot.nodes.iter().any(|n| {
-                    (n.role == "list" || n.state.editable) && within(&captured.snapshot, n.id, id)
-                })
-            {
-                break;
-            }
-            ancestor = old.parent;
-            let Ok(Some((fresh, _))) = object::read_node_properties(
-                &captured.bus,
-                &captured.objects[id],
-                id,
-                old.parent,
-                false,
-                "title_parent",
-            )
-            .await
-            else {
-                continue;
-            };
-            let mut candidate = captured.clone();
-            // Compact the old branch so repeated switches do not accumulate stale labels.
-            let reference = candidate.objects[id].clone();
-            super::conversation_access::remove_descendants(
-                &mut candidate.snapshot,
-                &mut candidate.objects,
-                &mut candidate.children,
-                &[id],
-            );
-            let id = candidate
-                .objects
-                .iter()
-                .position(|o| o == &reference)
-                .ok_or(ReadError::IncompleteSnapshot)?;
-            candidate.snapshot.nodes[id] = crate::model::UiNode { id, ..fresh };
-            if expand(&mut candidate, id).await.is_ok()
-                && super::conversation_access::Anchors::locate(&candidate.snapshot).is_ok()
-            {
-                *captured = candidate;
-                return Ok(());
-            }
+        let id = repair_root(&captured.snapshot, title).ok_or(ReadError::IncompleteSnapshot)?;
+        let old = &captured.snapshot.nodes[id];
+        let Ok(Some((fresh, _))) = object::read_node_properties(
+            &captured.bus,
+            &captured.objects[id],
+            id,
+            old.parent,
+            false,
+            "title_parent",
+        )
+        .await
+        else {
+            return Err(ReadError::IncompleteSnapshot);
+        };
+        let mut candidate = captured.clone();
+        // Compact the old branch so repeated switches do not accumulate stale labels.
+        let reference = candidate.objects[id].clone();
+        super::conversation_access::remove_descendants(
+            &mut candidate.snapshot,
+            &mut candidate.objects,
+            &mut candidate.children,
+            &[id],
+        );
+        let id = candidate
+            .objects
+            .iter()
+            .position(|o| o == &reference)
+            .ok_or(ReadError::IncompleteSnapshot)?;
+        candidate.snapshot.nodes[id] = crate::model::UiNode { id, ..fresh };
+        if expand(&mut candidate, id).await.is_ok()
+            && super::conversation_access::Anchors::locate(&candidate.snapshot).is_ok()
+        {
+            *captured = candidate;
+            return Ok(());
         }
         Err(ReadError::IncompleteSnapshot)
     }))
     .await
+}
+
+fn repair_root(snapshot: &crate::model::UiSnapshot, title: usize) -> Option<usize> {
+    let mut ancestor = snapshot.nodes[title].parent;
+    let mut boundary = None;
+    // In real Qt layouts several nested title wrappers disappear together. Choose
+    // the outermost title-only branch in memory, instead of probing each dead wrapper.
+    for _ in 0..crate::model::MAX_DEPTH {
+        let Some(id) = ancestor else { break };
+        let old = &snapshot.nodes[id];
+        if ["application", "frame", "list", "text"].contains(&old.role.as_str())
+            || snapshot
+                .nodes
+                .iter()
+                .any(|n| (n.role == "list" || n.state.editable) && within(snapshot, n.id, id))
+        {
+            break;
+        }
+        boundary = Some(id);
+        ancestor = old.parent;
+    }
+    boundary
 }
 
 fn within(snapshot: &crate::model::UiSnapshot, mut id: usize, ancestor: usize) -> bool {
@@ -94,7 +104,7 @@ async fn expand(captured: &mut Captured, root: usize) -> Result<(), ReadError> {
     let initial = captured.snapshot.nodes.len();
     let mut seen = std::collections::HashSet::from([captured.objects[root].clone()]);
     while let Some((parent, depth)) = stack.pop() {
-        if depth >= 6 {
+        if depth >= 12 {
             return Err(ReadError::IncompleteSnapshot);
         }
         let children =
@@ -165,6 +175,10 @@ mod tests {
         assert!(!within(&snapshot, chat.list.id, title.id));
         let frame = snapshot.frame_of(chat.editor).unwrap();
         assert!(within(&snapshot, chat.editor.id, frame));
+        let boundary = repair_root(&snapshot, title.id).unwrap();
+        assert!(within(&snapshot, title.id, boundary));
+        assert!(!within(&snapshot, chat.editor.id, boundary));
+        assert!(!within(&snapshot, chat.list.id, boundary));
         let _ = anchors;
     }
 }
