@@ -107,7 +107,7 @@ async fn write_draft_indexed(
             .ok_or(ReadError::DraftEditorUnavailable)?
         }
     };
-    config.session.lock().await.invalidate_messages();
+    // Editing changes the editor region only; sending invalidates messages at the click.
     let acknowledged = match access.write(text).await {
         Ok(()) => true,
         Err(ReadError::DraftOutcomeUnknown) => false,

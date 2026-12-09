@@ -82,7 +82,7 @@ impl EventWatch {
                                 if changes_window(&message, &root) {
                                     tracing::debug!(interface=?header.interface(), member=?header.member(), path=?header.path(), "AT-SPI window structure changed");
                                     state.window_changed_because("atspi.window_structure", None);
-                                } else {
+                                } else if invalidates_messages(&message, &state) {
                                     state.changed();
                                 }
                                 if starts_window(&message, &root) && let Some(signal) = &state.startup {
@@ -124,6 +124,42 @@ impl EventWatch {
         if let Some(task) = self.task.take() {
             let _ = task.await;
         }
+    }
+}
+
+// Only suppress events whose semantics and source are known to be editor-only.
+// Unknown sources and body/structure changes retain conservative invalidation.
+fn invalidates_messages(message: &Message, state: &Invalidation) -> bool {
+    let header = message.header();
+    let interface = header.interface().map(|v| v.as_str());
+    if interface == Some("org.a11y.atspi.Event.Focus") {
+        return false;
+    }
+    if interface != Some("org.a11y.atspi.Event.Object") {
+        return true;
+    }
+    let own_editor = header
+        .sender()
+        .zip(header.path())
+        .is_some_and(|(sender, path)| state.is_editor(sender.as_str(), path.as_str()));
+    if !own_editor {
+        return true;
+    }
+    match header.member().map(|v| v.as_str()) {
+        Some("TextChanged" | "TextCaretMoved" | "TextSelectionChanged") => false,
+        Some("StateChanged") => {
+            let body = message.body();
+            let harmless = |kind: &str| matches!(kind, "focused" | "showing" | "visible");
+            !body
+                .deserialize::<EventBodyQtBorrowed<'_>>()
+                .map(|b| harmless(b.kind))
+                .or_else(|_| {
+                    body.deserialize::<EventBodyBorrowed<'_>>()
+                        .map(|b| harmless(b.kind))
+                })
+                .unwrap_or(false)
+        }
+        _ => true,
     }
 }
 
@@ -221,6 +257,36 @@ impl Drop for EventWatch {
 mod tests {
     use super::*;
     use atspi::events::{EventBodyOwned, EventBodyQtOwned};
+
+    #[test]
+    fn only_known_editor_events_leave_the_message_cache_valid() {
+        let state = Invalidation::default();
+        state.bind_editor(":1.5", "/editor");
+        for (sender, path, member, kind, dirty) in [
+            (":1.5", "/editor", "TextChanged", "insert", false),
+            (":1.5", "/editor", "TextChanged", "delete", false),
+            (":1.5", "/message", "TextChanged", "insert", true),
+            (":1.6", "/editor", "TextChanged", "insert", true),
+            (":1.5", "/editor", "PropertyChange", "accessible-name", true),
+            (":1.5", "/editor", "StateChanged", "showing", false),
+            (":1.5", "/editor", "StateChanged", "defunct", true),
+            (":1.5", "/message", "StateChanged", "showing", true),
+        ] {
+            let mut body = EventBodyQtOwned::default();
+            body.kind = kind.into();
+            let message = Message::signal(path, "org.a11y.atspi.Event.Object", member)
+                .unwrap()
+                .sender(sender)
+                .unwrap()
+                .build(&body)
+                .unwrap();
+            assert_eq!(
+                invalidates_messages(&message, &state),
+                dirty,
+                "{path} {member} {kind}"
+            );
+        }
+    }
 
     #[test]
     fn normal_draft_and_focus_notifications_preserve_the_window_observation() {

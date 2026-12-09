@@ -118,10 +118,10 @@ impl XAction {
     }
 
     fn invalidate_before(&self, session: &mut accessibility::Session) {
-        if self.keeps_write_index() {
-            session.invalidate_messages();
-        } else {
-            session.invalidate();
+        match self {
+            Self::NavigateFocus | Self::SendFocus { .. } => {}
+            Self::NavigateClick | Self::SendClick { .. } => session.invalidate_messages(),
+            _ => session.invalidate(),
         }
     }
 }

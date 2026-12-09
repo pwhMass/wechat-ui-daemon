@@ -88,7 +88,7 @@ impl Session {
     }
 
     pub(in crate::ui) fn invalidate_messages(&mut self) {
-        // 定位引用由连接和实时控件检查验证。正文、空草稿结论与消息观察值都不能跨命令复用。
+        // 定位引用独立保留；切会话或发送点击会使正文失效。空草稿结论始终不跨命令复用。
         self.messages.clear();
         if let Some(c) = &self.connected {
             c.invalidation.changed();
@@ -296,6 +296,12 @@ impl Session {
         if complete {
             self.status
                 .remember(&captured, c.invalidation.window_revision());
+            if let Ok(chat) = wechat::current_conversation(&captured.snapshot) {
+                let reference = &captured.objects[chat.editor.id];
+                if let Some(sender) = reference.name_as_str() {
+                    c.invalidation.bind_editor(sender, reference.path_as_str());
+                }
+            }
             c.discovered = true;
             self.write_index = Some(captured.clone());
         }
