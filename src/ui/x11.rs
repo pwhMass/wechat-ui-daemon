@@ -723,8 +723,26 @@ impl GeometryWatch {
                                     .unwrap_or_else(|e| e.into_inner())
                                     .geometry = geometry;
                             }
-                        } else if matches!(event, Event::PropertyNotify(_)) {
-                            state.changed();
+                        } else if let Event::PropertyNotify(e) = event {
+                            state.changed_by(super::invalidation::Change {
+                                source: "x11",
+                                signal: "PropertyNotify",
+                                detail: if e.state == Property::NEW_VALUE {
+                                    "new_value"
+                                } else {
+                                    "deleted"
+                                },
+                                region: if e.window == desktop.root {
+                                    "root_window"
+                                } else if e.window == desktop.window {
+                                    "client_window"
+                                } else {
+                                    "other_window"
+                                },
+                                window: Some(e.window),
+                                atom: Some(e.atom),
+                                ..Default::default()
+                            });
                         }
                     }
                     Ok(None) => std::thread::sleep(Duration::from_millis(10)),

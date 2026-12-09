@@ -40,6 +40,14 @@ impl MessageRegion {
         limit: usize,
         invalidation: &Invalidation,
     ) -> Result<(UiSnapshot, Instant), &'static str> {
+        if crate::ui::invalidation::trace_enabled() {
+            telemetry::Context::current().message_cache_revision(
+                invalidation.trace_id(),
+                "reuse",
+                self.cached.as_ref().map(|c| c.version),
+                invalidation.version(),
+            );
+        }
         let cached = self.cached.as_ref().ok_or("cache_empty")?;
         if let Some(reason) = cache_rejection(
             cached.built.elapsed(),

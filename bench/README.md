@@ -127,3 +127,13 @@ python3 bench/mixed_report.py /absolute/path/new-output
 逐次 TRACE 日志的 `object_id` 是已有代理 destination/path 的指纹，仅在 TRACE 下计算，没有额外 IPC。相同用途标签可以对应不同节点；汇总只将相同指纹和方法的多次读取列为重复候选，跨动作复核仍可能有必要。原始记录、触发原因和源码共同决定哪些通信可删。
 
 `mixed_report.py` 将客户端与 `server.jsonl` 合并，输出每请求 RTT、排队、D-Bus、控件扫描、局部节点数和重复候选。可用 `--template <旧时间线HTML> --html <新HTML>` 复用本地时间线布局；传入数据必须脱敏。对象指纹只用于诊断，不参与控件校验或缓存有效性判断。
+
+## 消息缓存失效归因
+
+诊断时可单独开启 `wechat_ui_daemon::telemetry::invalidation=trace`。它不改变原来的失效规则，不发起 UI 查询。
+
+`message_invalidation` 记录 `watch_id`、消息版本 `version`、`invalidated`、来源 `source`、接口/信号、受限的 detail、区域及对象指纹；X11 属性通知另带数字 `window` / `atom`，不在事件处理线程查询属性名称或值。被过滤的通知也会记录，但不推进版本。未知信号名、detail 归为 `other`，不保存任意正文、属性值或原始对象路径。
+
+`message_cache_revision` 将读请求与该版本对应：`phase=reuse` 的 `cached_version < current_version` 时，取同一 `watch_id` 中 `(cached_version, current_version]` 的所有失效记录；`phase=capture` 披露采集期间版本是否变化。不同监听实例的版本不能直接比较。后台事件没有强行挂到某条 HTTP 请求上。
+
+区域映射只在此 TRACE 模式下从已有索引生成；它还利用已有列表子引用标记未采样的行，不读取更多节点。对象指纹与逐调用 TRACE 使用同一个计算方法。版本区间若有日志缺口，应报告缺口，不猜测触发事件。

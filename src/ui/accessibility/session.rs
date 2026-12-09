@@ -91,7 +91,11 @@ impl Session {
         // 定位引用独立保留；切会话或发送点击会使正文失效。空草稿结论始终不跨命令复用。
         self.messages.clear();
         if let Some(c) = &self.connected {
-            c.invalidation.changed();
+            c.invalidation.changed_by(crate::ui::invalidation::Change {
+                source: "command",
+                signal: "invalidate_messages",
+                ..Default::default()
+            });
         }
     }
 
@@ -304,11 +308,23 @@ impl Session {
                     c.invalidation.bind_editor(sender, reference.path_as_str());
                 }
             }
+            if crate::ui::invalidation::trace_enabled() {
+                c.invalidation
+                    .bind_regions(events::source_regions(&captured));
+            }
             c.discovered = true;
             self.write_index = Some(captured.clone());
         }
         // 只有含正文的快照可以回给后续读请求，期间收到通知的快照也不参加复用。
         if scope == Scope::Messages {
+            if crate::ui::invalidation::trace_enabled() {
+                telemetry::Context::current().message_cache_revision(
+                    c.invalidation.trace_id(),
+                    "capture",
+                    Some(before),
+                    c.invalidation.version(),
+                );
+            }
             if complete && before == c.invalidation.version() {
                 self.messages.record(captured, before, started);
             } else {

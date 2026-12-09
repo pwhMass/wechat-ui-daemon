@@ -10,6 +10,11 @@ use std::{
 };
 use tokio::sync::watch;
 
+mod trace;
+pub(super) use trace::Change;
+#[cfg(target_os = "linux")]
+pub(super) use trace::enabled as trace_enabled;
+
 #[derive(Clone)]
 pub(super) struct WindowRevision {
     watch: Arc<Invalidation>,
@@ -121,6 +126,7 @@ pub(super) struct Invalidation {
     pub(super) startup: Option<Arc<super::startup::Startup>>,
     /// Message-body revision. Window changes also invalidate bodies, editor changes do not.
     version: AtomicU64,
+    trace: trace::TraceState,
     #[cfg(target_os = "linux")]
     editor_source: Mutex<Option<(String, String)>>,
     window_version: AtomicU64,
@@ -185,7 +191,11 @@ impl Invalidation {
             .is_some_and(|(s, p)| s == sender && p == path)
     }
     pub(super) fn changed(&self) {
-        self.version.fetch_add(1, Ordering::AcqRel);
+        self.changed_by(Change {
+            source: "command",
+            signal: "unspecified",
+            ..Change::default()
+        });
     }
     pub(super) fn version(&self) -> u64 {
         self.version.load(Ordering::Acquire)
@@ -195,6 +205,23 @@ impl Invalidation {
         self.window_changed_because("unspecified", None);
     }
     pub(super) fn window_changed_because(&self, cause: &'static str, window: Option<u32>) {
+        self.window_changed_from(
+            cause,
+            window,
+            Change {
+                source: "window",
+                signal: cause,
+                window,
+                ..Default::default()
+            },
+        );
+    }
+    pub(super) fn window_changed_from(
+        &self,
+        cause: &'static str,
+        window: Option<u32>,
+        change: Change<'_>,
+    ) {
         let version = self.window_version.fetch_add(1, Ordering::AcqRel) + 1;
         *self
             .last_window_change
@@ -204,7 +231,7 @@ impl Invalidation {
             cause,
             window,
         });
-        self.changed();
+        self.changed_by(change);
     }
     pub(super) fn window_version(&self) -> u64 {
         self.window_version.load(Ordering::Acquire)
@@ -285,7 +312,11 @@ impl Invalidation {
     }
     pub(super) fn event_lost(&self) {
         self.events_healthy.store(false, Ordering::Release);
-        self.changed();
+        self.changed_by(Change {
+            source: "listener",
+            signal: "atspi_stream_lost",
+            ..Change::default()
+        });
         self.send_updates.send_replace(None);
         self.media_updates.send_replace(None);
     }

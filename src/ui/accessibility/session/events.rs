@@ -2,7 +2,7 @@
 use crate::{
     error::ReadError,
     telemetry,
-    ui::invalidation::{EditorTextChange, Invalidation},
+    ui::invalidation::{EditorTextChange, Invalidation, trace_enabled},
 };
 use atspi::{
     ObjectRefOwned,
@@ -16,6 +16,10 @@ use std::{
     time::Instant,
 };
 use tokio::sync::oneshot;
+
+mod trace;
+use trace::signal_cause;
+pub(super) use trace::source_regions;
 
 pub(super) struct EventWatch {
     stop: Option<oneshot::Sender<()>>,
@@ -80,10 +84,15 @@ impl EventWatch {
                             let header=message.header();
                             if header.interface().is_some_and(|i|i.as_str().starts_with("org.a11y.atspi.Event.") || i.as_str()=="org.a11y.atspi.Cache") {
                                 if changes_window(&message, &root) {
-                                    tracing::debug!(interface=?header.interface(), member=?header.member(), path=?header.path(), "AT-SPI window structure changed");
-                                    state.window_changed_because("atspi.window_structure", None);
-                                } else if invalidates_messages(&message, &state) {
-                                    state.changed();
+                                    if trace_enabled() {
+                                        state.window_changed_from("atspi.window_structure", None, signal_cause(&message, &state));
+                                    } else { state.window_changed_because("atspi.window_structure", None); }
+                                } else {
+                                    let dirty = invalidates_messages(&message, &state);
+                                    if trace_enabled() {
+                                        let cause = signal_cause(&message, &state);
+                                        if dirty { state.changed_by(cause); } else { state.trace_ignored(cause); }
+                                    } else if dirty { state.changed(); }
                                 }
                                 if starts_window(&message, &root) && let Some(signal) = &state.startup {
                                     signal.request();
@@ -255,8 +264,36 @@ impl Drop for EventWatch {
 
 #[cfg(test)]
 mod tests {
+    use super::trace::safe_detail;
     use super::*;
     use atspi::events::{EventBodyOwned, EventBodyQtOwned};
+
+    #[test]
+    fn diagnostic_metadata_excludes_nonstandard_payload_text() {
+        let state = Invalidation::default();
+        state.bind_editor(":1.5", "/editor");
+        state.bind_regions(vec![((":1.5".into(), "/row".into()), "message_row")]);
+        assert_eq!(state.event_region(":1.5", "/editor"), "editor");
+        assert_eq!(state.event_region(":1.5", "/row"), "message_row");
+        assert_eq!(state.event_region(":1.6", "/row"), "unknown");
+        assert_eq!(safe_detail("private text"), "other");
+        let mut body = EventBodyQtOwned::default();
+        body.kind = "private text".into();
+        let signal = Message::signal("/row", "org.a11y.atspi.Event.Object", "TextChanged")
+            .unwrap()
+            .sender(":1.5")
+            .unwrap()
+            .build(&body)
+            .unwrap();
+        let cause = signal_cause(&signal, &state);
+        assert_eq!(cause.signal, "TextChanged");
+        assert_eq!(cause.detail, "other");
+        assert_eq!(cause.region, "message_row");
+        assert_eq!(
+            cause.object_id,
+            Some(telemetry::object_fingerprint(":1.5", "/row"))
+        );
+    }
 
     #[test]
     fn only_known_editor_events_leave_the_message_cache_valid() {

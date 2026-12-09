@@ -69,6 +69,20 @@ pub(crate) struct Context {
 
 impl Context {
     #[cfg(target_os = "linux")]
+    pub(crate) fn message_cache_revision(
+        &self,
+        watch_id: u64,
+        phase: &'static str,
+        cached: Option<u64>,
+        current: u64,
+    ) {
+        tracing::trace!(target: "wechat_ui_daemon::telemetry::invalidation", event="message_cache_revision",
+            request_id=%self.request_id, run_id=%self.run_id, case_id=%self.case_id,
+            watch_id, phase, cache_present=cached.is_some(), cached_version=cached.unwrap_or(0), current_version=current,
+            at_ms=self.offset(Instant::now()));
+    }
+
+    #[cfg(target_os = "linux")]
     pub(crate) fn window_guard_rejected(&self, stage: &'static str, report: &WindowGuardReport) {
         tracing::debug!(target: "wechat_ui_daemon::telemetry", event="window_guard_rejected",
             request_id=%self.request_id, run_id=%self.run_id, case_id=%self.case_id,
@@ -306,6 +320,15 @@ pub(crate) async fn bus_call<T, E>(
     measure_dbus(control, method, false, None, future).await
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn object_fingerprint(destination: &str, path: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    destination.hash(&mut hasher);
+    path.hash(&mut hasher);
+    hasher.finish()
+}
+
 /// 仅对详细日志计算对象指纹；destination/path 已在代理内，不产生任何 D-Bus 查询。
 #[cfg(target_os = "linux")]
 pub(crate) async fn node_call_on<T, E>(
@@ -315,15 +338,8 @@ pub(crate) async fn node_call_on<T, E>(
     future: impl Future<Output = Result<T, E>>,
 ) -> Result<T, E> {
     let object_id =
-        tracing::enabled!(target: "wechat_ui_daemon::telemetry::dbus", tracing::Level::TRACE).then(
-            || {
-                use std::hash::{Hash, Hasher};
-                let mut hasher = std::collections::hash_map::DefaultHasher::new();
-                proxy.destination().as_str().hash(&mut hasher);
-                proxy.path().as_str().hash(&mut hasher);
-                hasher.finish()
-            },
-        );
+        tracing::enabled!(target: "wechat_ui_daemon::telemetry::dbus", tracing::Level::TRACE)
+            .then(|| object_fingerprint(proxy.destination().as_str(), proxy.path().as_str()));
     measure_dbus(control, method, true, object_id, future).await
 }
 
