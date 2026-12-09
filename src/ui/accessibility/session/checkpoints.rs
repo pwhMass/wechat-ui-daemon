@@ -2,14 +2,19 @@
 use super::super::{capture::Captured, object};
 use crate::{
     error::ReadError,
-    model::{Rect, UiNode, UiSnapshot},
-    telemetry, wechat,
+    model::{Rect, UiNode, UiSnapshot, UiState},
+    telemetry,
+    ui::{
+        invalidation::{Invalidation, WindowRevision},
+        x11::FocusedWindow,
+    },
+    wechat,
 };
 use atspi::{
     ObjectRefOwned,
     zbus::{self, Connection},
 };
-use std::time::Instant;
+use std::{sync::Arc, time::Instant};
 
 #[derive(Clone, Copy)]
 enum Kind {
@@ -22,7 +27,7 @@ enum Kind {
 enum Check {
     Application(Vec<ObjectRefOwned>),
     Window {
-        visible: bool,
+        state: UiState,
         bounds: Rect,
     },
     Editor {
@@ -40,7 +45,9 @@ impl Check {
     fn matches(&self, old: &UiNode, children: &[ObjectRefOwned]) -> bool {
         match self {
             Self::Application(current) => current == children,
-            Self::Window { visible, bounds } => *visible && old.bounds == Some(*bounds),
+            Self::Window { state, bounds } => {
+                state.visible && state.showing && !state.defunct && old.bounds == Some(*bounds)
+            }
             Self::Editor { visible, name } => *visible && !old.name_truncated && *name == old.name,
             Self::Messages {
                 visible,
@@ -52,28 +59,35 @@ impl Check {
 }
 
 async fn read(bus: &Connection, object: &ObjectRefOwned, kind: Kind) -> Result<Check, zbus::Error> {
+    let control = match kind {
+        Kind::Application => "application_root",
+        Kind::Window => "window",
+        Kind::Editor => "editor",
+        Kind::Messages => "messages",
+    };
     let proxy = object::accessible_proxy(bus, object).await?;
     // 应用根只比较窗口引用，不递归展开或探测所有隐藏子项。
     if matches!(kind, Kind::Application) {
         return Ok(Check::Application(
-            telemetry::node_call(proxy.get_children()).await?,
+            telemetry::node_call(control, "Accessible.GetChildren", proxy.get_children()).await?,
         ));
     }
-    let state = object::read_state(&proxy).await?;
+    let state = object::read_state(&proxy, control).await?;
     let visible = state.visible && state.showing && !state.defunct;
     if matches!(kind, Kind::Editor) {
         return Ok(Check::Editor {
             visible,
-            name: telemetry::node_call(proxy.name()).await?,
+            name: telemetry::node_call(control, "Accessible.Name", proxy.name()).await?,
         });
     }
-    let bounds = object::read_screen_bounds(bus, object).await?;
+    let bounds = object::read_screen_bounds(bus, object, control).await?;
     Ok(match kind {
-        Kind::Window => Check::Window { visible, bounds },
+        Kind::Window => Check::Window { state, bounds },
         Kind::Messages => Check::Messages {
             visible,
             bounds,
-            children: telemetry::node_call(proxy.get_children()).await?,
+            children: telemetry::node_call(control, "Accessible.GetChildren", proxy.get_children())
+                .await?,
         },
         Kind::Application | Kind::Editor => unreachable!(),
     })
@@ -123,29 +137,127 @@ pub(super) async fn refresh(captured: &Captured) -> Result<UiSnapshot, ReadError
     Ok(snapshot)
 }
 
-pub(super) async fn check_window(captured: &Captured) -> Result<(), ReadError> {
+pub(super) async fn check_window(captured: &Captured) -> Result<([usize; 2], UiState), ReadError> {
     // 草稿会改变输入区和消息视口，写入后不能要求整个消息列表布局不变。
     // 此处只检查应用窗口引用、主窗口可见性及几何，编辑框另行实时读取。
-    for (id, kind) in plan(&captured.snapshot)?.into_iter().take(2) {
+    let [app, frame, ..] = plan(&captured.snapshot)?;
+    let check = |(id, kind): (usize, Kind)| async move {
         let check = read(&captured.bus, &captured.objects[id], kind)
             .await
             .map_err(|_| ReadError::DraftEditorUnavailable)?;
         if !check.matches(&captured.snapshot.nodes[id], &captured.children[id]) {
             return Err(ReadError::DraftEditorUnavailable);
         }
+        Ok(check)
+    };
+    check(app).await?;
+    let Check::Window { state, .. } = check(frame).await? else {
+        unreachable!()
+    };
+    Ok(([app.0, frame.0], state))
+}
+
+/// 只在当前发送命令内复用。写入及聚焦会改变正文和焦点，因此单独跟踪窗口变化。
+pub(in crate::ui) struct CheckedWindow {
+    revision: WindowRevision,
+    root: ObjectRefOwned,
+    frame: ObjectRefOwned,
+    bounds: Option<Rect>,
+    pub(super) state: UiState,
+    x11_window: Option<FocusedWindow>,
+}
+
+impl CheckedWindow {
+    pub(super) fn new(
+        captured: &Captured,
+        [root, frame]: [usize; 2],
+        state: UiState,
+        revision: WindowRevision,
+        x11_window: Option<FocusedWindow>,
+    ) -> Self {
+        Self {
+            revision,
+            root: captured.objects[root].clone(),
+            frame: captured.objects[frame].clone(),
+            bounds: captured.snapshot.nodes[frame].bounds,
+            state,
+            x11_window,
+        }
     }
-    Ok(())
+
+    pub(super) fn is_current(&self) -> bool {
+        self.revision.is_current()
+    }
+
+    pub(in crate::ui) fn into_click_check(self) -> Option<(FocusedWindow, WindowRevision)> {
+        self.x11_window.map(|window| (window, self.revision))
+    }
+
+    pub(in crate::ui) fn matches_focus(&self, focused: FocusedWindow) -> bool {
+        self.x11_window == Some(focused)
+    }
+
+    pub(super) fn matches(
+        &self,
+        invalidation: &Arc<Invalidation>,
+        root: &ObjectRefOwned,
+        frame: &ObjectRefOwned,
+        bounds: Option<Rect>,
+    ) -> bool {
+        self.revision.belongs_to(invalidation)
+            && &self.root == root
+            && &self.frame == frame
+            && self.bounds == bounds
+            && self.state.enabled
+            && self.is_current()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::Ordering;
 
     fn fixture() -> UiSnapshot {
         serde_json::from_str(include_str!(
             "../../../../tests/fixtures/visible-friend.json"
         ))
         .unwrap()
+    }
+
+    #[test]
+    fn checked_window_is_bound_to_the_connection_objects_and_geometry() {
+        let invalidation = Arc::new(Invalidation::default());
+        invalidation.events_healthy.store(true, Ordering::Release);
+        invalidation.geometry_healthy.store(true, Ordering::Release);
+        let root = ObjectRefOwned::from_static_str_unchecked(":1.5", "/root");
+        let frame = ObjectRefOwned::from_static_str_unchecked(":1.5", "/frame");
+        let bounds = Some(Rect {
+            x: 0,
+            y: 0,
+            width: 400,
+            height: 400,
+        });
+        let checked = CheckedWindow {
+            revision: invalidation.window_revision(),
+            root: root.clone(),
+            frame: frame.clone(),
+            bounds,
+            x11_window: None,
+            state: UiState {
+                enabled: true,
+                ..UiState::default()
+            },
+        };
+
+        assert!(checked.matches(&invalidation, &root, &frame, bounds));
+        assert!(!checked.matches(&Arc::new(Invalidation::default()), &root, &frame, bounds));
+        assert!(!checked.matches(&invalidation, &root, &root, bounds));
+        assert!(!checked.matches(&invalidation, &root, &frame, None));
+        invalidation.changed();
+        assert!(checked.matches(&invalidation, &root, &frame, bounds));
+        invalidation.window_changed();
+        assert!(!checked.matches(&invalidation, &root, &frame, bounds));
     }
 
     #[test]

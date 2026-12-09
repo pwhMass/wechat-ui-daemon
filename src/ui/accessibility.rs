@@ -6,4 +6,4 @@ mod draft;
 mod object;
 mod session;
 
-pub(super) use session::{DraftAccess, SendAccess, SendEditor, Session};
+pub(super) use session::{CheckedWindow, DraftAccess, SendAccess, SendEditor, Session};

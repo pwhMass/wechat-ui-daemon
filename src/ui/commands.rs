@@ -2,36 +2,59 @@
 
 mod conversation;
 mod draft;
+mod image;
 mod login;
 mod send;
 
 pub(super) use conversation::read_target;
 pub(super) use draft::prepare_draft;
+pub(super) use image::send_image;
 pub(super) use login::{read_qr, start_login};
 pub(super) use send::send_message;
 
 use super::{Backend, Target};
 #[cfg(target_os = "linux")]
-use super::{accessibility, x11};
+use super::{accessibility, invalidation::WindowRevision, x11};
 #[cfg(target_os = "linux")]
 use crate::telemetry::Context;
 use crate::{error::ReadError, model::UiSnapshot, telemetry};
 #[cfg(target_os = "linux")]
-use std::time::{Duration, Instant};
+use std::{
+    sync::{Arc, OnceLock},
+    time::{Duration, Instant},
+};
 
 pub(super) async fn capture(config: &Backend) -> Result<UiSnapshot, ReadError> {
+    capture_with(config, CaptureKind::Full).await
+}
+
+#[derive(Clone, Copy)]
+enum CaptureKind {
+    Full,
+    Navigation,
+    #[cfg(target_os = "linux")]
+    Controls(&'static str),
+}
+
+async fn capture_with(config: &Backend, kind: CaptureKind) -> Result<UiSnapshot, ReadError> {
     telemetry::measure("capture", async {
         #[cfg(target_os = "linux")]
         {
             tokio::time::timeout(Duration::from_secs(15), async {
-                config.session.lock().await.full().await
+                let mut session = config.session.lock().await;
+                match kind {
+                    CaptureKind::Full => session.full().await,
+                    CaptureKind::Navigation if config.reuse_index => session.navigation().await,
+                    CaptureKind::Navigation => session.controls("navigate_without_index").await,
+                    CaptureKind::Controls(reason) => session.controls(reason).await,
+                }
             })
             .await
             .unwrap_or(Err(ReadError::CaptureTimedOut))
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = config;
+            let _ = (config, kind);
             Err(ReadError::UnsupportedPlatform)
         }
     })
@@ -39,14 +62,16 @@ pub(super) async fn capture(config: &Backend) -> Result<UiSnapshot, ReadError> {
 }
 
 pub(super) async fn read_capture(config: &Backend) -> Result<UiSnapshot, ReadError> {
-    if !config.reuse_index {
-        return capture(config).await;
-    }
     telemetry::measure("read_observation", async {
         #[cfg(target_os = "linux")]
         {
             tokio::time::timeout(Duration::from_secs(15), async {
-                config.session.lock().await.read().await
+                let mut session = config.session.lock().await;
+                if config.reuse_index {
+                    session.read().await
+                } else {
+                    session.messages().await
+                }
             })
             .await
             .unwrap_or(Err(ReadError::CaptureTimedOut))
@@ -60,22 +85,37 @@ pub(super) async fn read_capture(config: &Backend) -> Result<UiSnapshot, ReadErr
     .await
 }
 
-#[derive(Clone, Copy)]
 enum XAction {
     Focus,
     Click,
-    SendFocus,
-    SendClick,
+    NavigateFocus,
+    NavigateClick,
+    SendFocus {
+        #[cfg(target_os = "linux")]
+        focused: Arc<OnceLock<x11::FocusedWindow>>,
+    },
+    SendClick {
+        #[cfg(target_os = "linux")]
+        pressed_at: Arc<OnceLock<Instant>>,
+        #[cfg(target_os = "linux")]
+        window: Option<(x11::FocusedWindow, WindowRevision)>,
+    },
     Qr,
 }
 
 #[cfg(target_os = "linux")]
 impl XAction {
-    fn keeps_write_index(self) -> bool {
-        matches!(self, Self::SendFocus | Self::SendClick)
+    fn keeps_write_index(&self) -> bool {
+        matches!(
+            self,
+            Self::NavigateFocus
+                | Self::NavigateClick
+                | Self::SendFocus { .. }
+                | Self::SendClick { .. }
+        )
     }
 
-    fn invalidate_before(self, session: &mut accessibility::Session) {
+    fn invalidate_before(&self, session: &mut accessibility::Session) {
         if self.keeps_write_index() {
             session.invalidate_messages();
         } else {
@@ -96,26 +136,59 @@ async fn x_action(config: &Backend, target: Target, action: XAction) -> Result<V
         // 不能用外层 timeout 丢弃 JoinHandle：阻塞任务不会因此停止，延迟点击仍可能发生。
         let context = Context::current();
         let queued = Instant::now();
+        let keeps_write_index = action.keeps_write_index();
         let result = tokio::task::spawn_blocking(move || {
             context.sync_scope(|| {
                 context.queue("blocking_started", queued.elapsed().as_secs_f64() * 1000.0);
                 telemetry::measure_sync(
                     match action {
-                        XAction::Focus | XAction::SendFocus => "x11_focus",
-                        XAction::Click | XAction::SendClick => "x11_click",
+                        XAction::Focus | XAction::SendFocus { .. } => "x11_focus",
+                        XAction::Click | XAction::SendClick { .. } => "x11_click",
+                        XAction::NavigateFocus => "navigation_focus",
+                        XAction::NavigateClick => "navigation_click",
                         XAction::Qr => "qr_pixels",
                     },
-                    || match action {
-                        XAction::Focus | XAction::SendFocus => {
+                    || match &action {
+                        XAction::Focus | XAction::NavigateFocus => {
                             x11::focus(&bound_config, &target).map(|_| Vec::new())
                         }
-                        XAction::Click | XAction::SendClick => {
-                            x11::click(&bound_config, &target, || {
-                                if matches!(action, XAction::SendClick) {
-                                    telemetry::send_click_attempted();
-                                }
+                        XAction::SendFocus { focused } => {
+                            x11::focus(&bound_config, &target).map(|window| {
+                                let _ = focused.set(window);
+                                Vec::new()
                             })
-                            .map(|_| Vec::new())
+                        }
+                        XAction::Click | XAction::NavigateClick | XAction::SendClick { .. } => {
+                            // 文件传输助手实测文字发送可零延迟释放。导航和登录继续留 20 ms。
+                            let (release_delay_ms, pressed_at, window) = match &action {
+                                XAction::SendClick { pressed_at, window } => {
+                                    (0, Some(pressed_at), window.as_ref())
+                                }
+                                _ => (20, None, None),
+                            };
+                            let result = x11::click(
+                                &bound_config,
+                                &target,
+                                release_delay_ms,
+                                window.map(|(focused, _)| *focused),
+                                || {
+                                    if window.is_some_and(|(_, checked)| !checked.is_current()) {
+                                        return Err(ReadError::WindowChanged);
+                                    }
+                                    if let Some(pressed_at) = pressed_at {
+                                        telemetry::send_click_attempted();
+                                        let _ = pressed_at.set(Instant::now());
+                                    }
+                                    Ok(())
+                                },
+                            );
+                            // 先提交 XTEST，再补记保存的时点，避免日志占用按下前的路径。
+                            if let Some(&instant) =
+                                pressed_at.and_then(|pressed_at| pressed_at.get())
+                            {
+                                context.send_click_press(instant);
+                            }
+                            result.map(|_| Vec::new())
                         }
                         XAction::Qr => x11::qr_png(&bound_config, &target),
                     },
@@ -124,7 +197,7 @@ async fn x_action(config: &Backend, target: Target, action: XAction) -> Result<V
         })
         .await
         .unwrap_or(Err(ReadError::ActionOutcomeUnknown));
-        if action.keeps_write_index() && result.is_err() {
+        if keeps_write_index && result.is_err() {
             config.session.lock().await.invalidate();
         }
         result

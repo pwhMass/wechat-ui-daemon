@@ -69,7 +69,7 @@ fn reads_message_rows_without_promoting_preview_or_guessing_metadata() {
     let snapshot = snapshot();
     let result = read_current(&snapshot, 20).unwrap();
     assert_eq!(result.chat, "文件传输助手");
-    assert_eq!(result.scope, "visible");
+    assert_eq!(result.scope, "loaded");
     assert_eq!(result.items.len(), 2);
     assert_eq!(result.items[0].text.as_deref(), Some("13:58"));
     assert_eq!(result.items[1].text.as_deref(), Some("示例正文"));
@@ -81,9 +81,16 @@ fn reads_message_rows_without_promoting_preview_or_guessing_metadata() {
 }
 
 #[test]
-fn hidden_ancestors_and_offscreen_rows_are_excluded() {
+fn includes_offscreen_rows_without_bounds_but_requires_an_open_conversation() {
     let mut snapshot = snapshot();
     snapshot.nodes[5].bounds.as_mut().unwrap().x = 200;
+    snapshot.nodes[5].state.showing = false;
+    snapshot.nodes[6].bounds = None;
+    snapshot.nodes[6].state.visible = false;
+    let result = read_current(&snapshot, 20).unwrap();
+    assert_eq!(result.items.len(), 2);
+    assert!(result.items.iter().all(|item| item.bounds.is_none()));
+    snapshot.nodes[6].state.defunct = true;
     assert_eq!(read_current(&snapshot, 20).unwrap().items.len(), 1);
     snapshot.nodes[2].state.showing = false;
     assert_eq!(

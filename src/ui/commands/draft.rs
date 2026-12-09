@@ -19,6 +19,12 @@ pub(in crate::ui) struct PreparedDraft {
     editor: draft::Editor,
 }
 
+pub(super) struct PreparedSendDraft {
+    pub(super) editor: draft::Editor,
+    #[cfg(target_os = "linux")]
+    pub(super) window: Option<accessibility::CheckedWindow>,
+}
+
 pub(in crate::ui) async fn prepare_draft(
     config: &Backend,
     request: DraftRequest,
@@ -131,7 +137,7 @@ async fn verify_draft_indexed(
 pub(super) async fn prepare_send_draft(
     config: &Backend,
     request: &SendRequest,
-) -> Result<draft::Editor, ReadError> {
+) -> Result<PreparedSendDraft, ReadError> {
     #[cfg(target_os = "linux")]
     if config.reuse_index {
         return telemetry::measure("prepare_draft", async {
@@ -141,7 +147,11 @@ pub(super) async fn prepare_send_draft(
             if !acknowledged {
                 verify_draft_indexed(&mut access, &request.target, &request.text).await?;
             }
-            Ok(access.into_editor())
+            let (editor, window) = access.into_send_target();
+            Ok(PreparedSendDraft {
+                editor,
+                window: acknowledged.then_some(window),
+            })
         })
         .await;
     }
@@ -153,5 +163,9 @@ pub(super) async fn prepare_send_draft(
         },
     )
     .await?;
-    Ok(prepared.editor)
+    Ok(PreparedSendDraft {
+        editor: prepared.editor,
+        #[cfg(target_os = "linux")]
+        window: None,
+    })
 }

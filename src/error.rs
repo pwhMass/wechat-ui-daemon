@@ -35,6 +35,10 @@ pub enum ReadError {
     DraftEditorUnavailable,
     DraftOutcomeUnknown,
     InvalidSendRequest,
+    InvalidImage,
+    UnsupportedImage,
+    ImageTooLarge,
+    ImagePrepareUnknown,
     SendControlUnavailable,
     SendOutcomeUnknown,
 }
@@ -73,6 +77,10 @@ impl ReadError {
             Self::DraftEditorUnavailable => "draft_editor_unavailable",
             Self::DraftOutcomeUnknown => "draft_outcome_unknown",
             Self::InvalidSendRequest => "invalid_send_request",
+            Self::InvalidImage => "invalid_image",
+            Self::UnsupportedImage => "unsupported_image",
+            Self::ImageTooLarge => "image_too_large",
+            Self::ImagePrepareUnknown => "image_prepare_unknown",
             Self::SendControlUnavailable => "send_control_unavailable",
             Self::SendOutcomeUnknown => "send_outcome_unknown",
         }
@@ -113,6 +121,10 @@ impl fmt::Display for ReadError {
             Self::DraftEditorUnavailable => "the requested chat has no unique visible, enabled and readable editable text control",
             Self::DraftOutcomeUnknown => "text may have been written but the exact draft could not be verified; inspect the editor before retrying",
             Self::InvalidSendRequest => "expected a valid target and nonblank text of at most 2000 Unicode scalar values; only newline and tab control characters are allowed",
+            Self::InvalidImage => "expected a valid target and a nonempty PNG or JPEG image header",
+            Self::UnsupportedImage => "only PNG and JPEG images are supported",
+            Self::ImageTooLarge => "image exceeds the 100 MiB limit",
+            Self::ImagePrepareUnknown => "image paste may have taken effect but its draft could not be verified; inspect the editor before retrying",
             Self::SendControlUnavailable => "the exact draft, message area and unique visible enabled send button could not be verified; no send click was attempted",
             Self::SendOutcomeUnknown => "a send click may have taken effect but the UI evidence is incomplete; inspect the conversation and do not automatically retry",
         })

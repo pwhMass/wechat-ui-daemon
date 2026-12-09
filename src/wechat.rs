@@ -78,18 +78,12 @@ fn read_conversation(
     let list = conversation.list;
     let editor = conversation.editor;
 
-    // 仅取消息列表的直接子项，并与列表视口相交；侧栏会话预览不属于消息正文。
+    // 按子项原顺序读取微信已加载的行，包括视口外的行。
     let rows: Vec<_> = snapshot
         .nodes
         .iter()
         .filter(|node| {
-            node.parent == Some(list.id)
-                && node.role == "list item"
-                && snapshot.is_visible(node)
-                && node
-                    .bounds
-                    .zip(list.bounds)
-                    .is_some_and(|(bounds, clip)| bounds.intersects(clip))
+            node.parent == Some(list.id) && node.role == "list item" && !node.state.defunct
         })
         .collect();
     let limited = rows.len() > limit;
@@ -108,7 +102,7 @@ fn read_conversation(
                 kind: "list_item",
                 text,
                 text_truncated,
-                bounds: node.bounds,
+                bounds: None,
                 // 控件文字不足以可靠推断发送者、收发方向或时间，保留未知而不猜测。
                 sender: None,
                 direction: None,
@@ -120,7 +114,7 @@ fn read_conversation(
     CurrentMessages {
         observation: snapshot.observation.clone(),
         chat: editor.name.clone(),
-        scope: "visible",
+        scope: "loaded",
         captured_at_unix_ms: snapshot.captured_at_unix_ms,
         limited,
         items,
@@ -131,6 +125,10 @@ fn read_conversation(
 pub(crate) struct CurrentConversation<'a> {
     pub list: &'a UiNode,
     pub editor: &'a UiNode,
+}
+
+pub(crate) fn is_messages_list(node: &UiNode) -> bool {
+    node.role == "list" && ["消息", "Messages"].contains(&node.name.as_str())
 }
 
 pub(crate) fn current_conversation(
@@ -144,11 +142,7 @@ pub(crate) fn current_conversation(
     let lists: Vec<_> = snapshot
         .nodes
         .iter()
-        .filter(|node| {
-            node.role == "list"
-                && ["消息", "Messages"].contains(&node.name.as_str())
-                && snapshot.is_visible(node)
-        })
+        .filter(|node| is_messages_list(node) && snapshot.is_visible(node))
         .collect();
     let list = match lists.as_slice() {
         [] => return Err(ReadError::NoCurrentConversation),

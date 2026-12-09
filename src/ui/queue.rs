@@ -6,12 +6,14 @@ use tokio::sync::{mpsc, oneshot};
 use super::{
     Backend, UiConfig,
     commands::{
-        capture, prepare_draft, read_capture, read_qr, read_target, send_message, start_login,
+        capture, prepare_draft, read_capture, read_qr, read_target, send_image, send_message,
+        start_login,
     },
 };
 use crate::{
     draft::{DraftRequest, DraftResult},
     error::ReadError,
+    image_send::{ImageRequest, ImageResult},
     login::{self, LoginMethod, LoginResult, LoginStatus, QrImage},
     model::{CurrentMessages, UiSnapshot},
     send::{SendRequest, SendResult},
@@ -31,6 +33,7 @@ enum Request {
     Read(ReadRequest, Reply<CurrentMessages>),
     Draft(DraftRequest, Reply<DraftResult>),
     Send(SendRequest, Reply<SendResult>),
+    Image(ImageRequest, Reply<ImageResult>),
     #[cfg(test)]
     Gate(oneshot::Sender<()>, oneshot::Receiver<()>, Reply<()>),
 }
@@ -48,6 +51,7 @@ impl Request {
             Self::Read(..) => "read",
             Self::Draft(..) => "draft",
             Self::Send(..) => "send",
+            Self::Image(..) => "send_image",
         }
     }
     fn canceled(&self) -> bool {
@@ -62,6 +66,7 @@ impl Request {
             Self::Read(_, reply) => reply.is_closed(),
             Self::Draft(_, reply) => reply.is_closed(),
             Self::Send(_, reply) => reply.is_closed(),
+            Self::Image(_, reply) => reply.is_closed(),
         }
     }
 }
@@ -195,7 +200,13 @@ impl UiService {
                                 completion,
                             ),
                             Request::Send(request, reply) => {
-                                finish(reply, send_message(&config, request).await, completion)
+                                // 发送的多阶段 Future 单独分配，避免撑大整个队列任务的栈帧。
+                                let result = Box::pin(send_message(&config, request)).await;
+                                finish(reply, result, completion)
+                            }
+                            Request::Image(request, reply) => {
+                                let result = Box::pin(send_image(&config, request)).await;
+                                finish(reply, result, completion)
                             }
                         }
                     })
@@ -256,6 +267,9 @@ impl UiService {
     pub async fn send_message(&self, request: SendRequest) -> Result<SendResult, ReadError> {
         request.validate()?;
         self.dispatch(|reply| Request::Send(request, reply)).await
+    }
+    pub async fn send_image(&self, request: ImageRequest) -> Result<ImageResult, ReadError> {
+        self.dispatch(|reply| Request::Image(request, reply)).await
     }
 }
 

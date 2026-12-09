@@ -84,7 +84,7 @@ pub struct UiSnapshot {
     pub observation: Option<UiObservation>,
 }
 
-/// checked_cache 只实时检查关键节点，消息内容来自最近完整采集；年龄披露复用边界。
+/// checked_cache 只实时检查关键节点，消息内容来自上次正文采集；年龄披露复用边界。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UiObservation {
     pub instance_generation: u64,
@@ -150,7 +150,7 @@ pub struct CurrentMessages {
     pub chat: String,
     pub scope: &'static str,
     pub captured_at_unix_ms: u64,
-    /// limit 对可见列表项生效，包含 UI 自身的时间分隔项。
+    /// limit 对微信已加载的列表项生效，包含 UI 自身的时间分隔项。
     pub limited: bool,
     pub items: Vec<VisibleChatItem>,
     #[serde(skip_serializing_if = "Option::is_none")]

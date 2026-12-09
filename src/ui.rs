@@ -3,7 +3,7 @@
 #[cfg(target_os = "linux")]
 mod accessibility;
 mod commands;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 mod invalidation;
 mod queue;
 #[cfg(target_os = "linux")]

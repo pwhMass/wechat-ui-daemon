@@ -35,9 +35,13 @@ async fn connect(address: &str) -> Result<Connection, zbus::Error> {
 }
 
 pub(super) async fn owner_pid(dbus: &DBusProxy<'_>, object: &ObjectRefOwned) -> Option<u32> {
-    dbus.get_connection_unix_process_id(object.name()?.clone().into())
-        .await
-        .ok()
+    telemetry::bus_call(
+        "application_owner",
+        "DBus.GetConnectionUnixProcessID",
+        dbus.get_connection_unix_process_id(object.name()?.clone().into()),
+    )
+    .await
+    .ok()
 }
 
 pub(super) async fn connect_root(
@@ -56,10 +60,13 @@ pub(super) async fn connect_root(
     let a11y = zbus::Proxy::new(&session, "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus")
         .await
         .map_err(|_| ReadError::AccessibilityUnavailable)?;
-    let address: String = a11y
-        .call("GetAddress", &())
-        .await
-        .map_err(|_| ReadError::AccessibilityUnavailable)?;
+    let address: String = telemetry::bus_call(
+        "accessibility_bus",
+        "Bus.GetAddress",
+        a11y.call("GetAddress", &()),
+    )
+    .await
+    .map_err(|_| ReadError::AccessibilityUnavailable)?;
     let bus = connect(&address)
         .await
         .map_err(|_| ReadError::AccessibilityUnavailable)?;
@@ -78,10 +85,13 @@ pub(super) async fn connect_root(
     let dbus = DBusProxy::new(&bus)
         .await
         .map_err(|_| ReadError::AccessibilityUnavailable)?;
-    let applications = registry
-        .get_children()
-        .await
-        .map_err(|_| ReadError::AccessibilityUnavailable)?;
+    let applications = telemetry::bus_call(
+        "registry",
+        "Accessible.GetChildren",
+        registry.get_children(),
+    )
+    .await
+    .map_err(|_| ReadError::AccessibilityUnavailable)?;
     // 应用名不能确定进程身份；向总线查询连接所属 PID，只遍历绑定微信注册的根。
     let mut roots = Vec::new();
     for application in applications {

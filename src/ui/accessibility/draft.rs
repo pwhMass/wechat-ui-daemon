@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use super::{
-    capture::Captured,
+    capture::{Captured, Scope},
     object::{read_node, text_proxy},
 };
 use crate::{
@@ -42,7 +42,14 @@ pub(super) async fn set_draft(
     // 串行 worker 只排除本服务请求之间的干扰，不能锁住其他程序或人工操作。
     let (live, _) = tokio::time::timeout(
         Duration::from_secs(5),
-        read_node(&captured.bus, object, current.node_id, parent),
+        read_node(
+            &captured.bus,
+            object,
+            current.node_id,
+            parent,
+            Scope::Full,
+            "editor",
+        ),
     )
     .await
     .map_err(|_| ReadError::CaptureTimedOut)?
@@ -83,7 +90,7 @@ pub(super) async fn write_empty_editor(
         .map_err(|_| ReadError::DraftEditorUnavailable)?;
     // 写入前必须直接确认 CharacterCount 为 0；读取层对负计数的兼容处理，
     // 不能成为把未知内容当成空草稿并覆盖的依据。
-    match readable.character_count().await {
+    match telemetry::bus_call("editor", "Text.CharacterCount", readable.character_count()).await {
         Ok(0) => {}
         Ok(n) if n > 0 => return Err(ReadError::DraftNotEmpty),
         _ => return Err(ReadError::DraftEditorUnavailable),
@@ -100,10 +107,13 @@ pub(super) async fn write_empty_editor(
     // 只设置文本，不发送按键、回车、剪贴板粘贴或“发送”按钮动作。最多尝试一次。
     telemetry::draft_write_attempted();
     match telemetry::measure("set_text_once", async {
-        proxy
-            .set_text_contents(text)
-            .await
-            .map_err(|_| ReadError::DraftOutcomeUnknown)
+        telemetry::bus_call(
+            "editor",
+            "EditableText.SetTextContents",
+            proxy.set_text_contents(text),
+        )
+        .await
+        .map_err(|_| ReadError::DraftOutcomeUnknown)
     })
     .await
     {

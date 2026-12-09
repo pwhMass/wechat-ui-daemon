@@ -1,9 +1,14 @@
 // SPDX-License-Identifier: MIT
+use super::capture::{Captured, Scope};
 use crate::{
     error::ReadError,
     model::{UiObservation, UiSnapshot},
     telemetry,
-    ui::{Target, UiConfig, invalidation::Invalidation, x11},
+    ui::{
+        Target, UiConfig,
+        invalidation::{DeleteTraceGuard, EditorTextChange, Invalidation},
+        x11,
+    },
     wechat,
 };
 use atspi::{
@@ -11,15 +16,17 @@ use atspi::{
     zbus::{Connection, fdo::DBusProxy},
 };
 use std::{
-    sync::{Arc, atomic::Ordering},
+    sync::{Arc, OnceLock, atomic::Ordering},
     time::{Duration, Instant},
 };
 
 mod checkpoints;
+mod conversation_access;
 mod draft_access;
 mod events;
 mod send_access;
 
+pub(in crate::ui) use checkpoints::CheckedWindow;
 pub(in crate::ui) use draft_access::DraftAccess;
 pub(in crate::ui) use send_access::{SendAccess, SendEditor};
 
@@ -31,6 +38,7 @@ struct Connected {
     invalidation: Arc<Invalidation>,
     _events: Option<events::EventWatch>,
     geometry: Option<x11::GeometryWatch>,
+    discovered: bool,
     opened: Instant,
 }
 
@@ -41,18 +49,13 @@ struct Cached {
     structure_at: u64,
 }
 
-struct WriteIndex {
-    captured: super::capture::Captured,
-    built: Instant,
-}
-
 /// 一个 worker 只持有一个 Session。稳定读取只检查四个关键节点，并复用消息行；
 /// 草稿另持定位索引，但空草稿判断、写入和回读都直接查询输入框。
 pub(in crate::ui) struct Session {
     config: UiConfig,
     connected: Option<Connected>,
     cached: Option<Cached>,
-    write_index: Option<WriteIndex>,
+    write_index: Option<super::capture::Captured>,
     generation: u64,
     revision: u64,
 }
@@ -78,7 +81,7 @@ impl Session {
     }
 
     pub(in crate::ui) fn invalidate_messages(&mut self) {
-        // 只保留定位引用及原到期时间。正文、空草稿结论与消息观察值都不能跨命令复用。
+        // 定位引用由连接和实时控件检查验证。正文、空草稿结论与消息观察值都不能跨命令复用。
         self.cached = None;
         if let Some(c) = &self.connected {
             c.invalidation.changed();
@@ -124,30 +127,69 @@ impl Session {
                 invalidation,
                 _events: events,
                 geometry: None,
+                discovered: false,
                 opened: Instant::now(),
             });
         }
         Ok(())
     }
 
-    async fn capture_bound(&self) -> Result<super::capture::Captured, ReadError> {
+    async fn capture_bound(&self, scope: Scope) -> Result<Captured, ReadError> {
         let c = self.connected.as_ref().unwrap();
-        super::capture::capture_on(&c.bus, &c.root, self.config.pid.unwrap()).await
+        super::capture::capture_on(&c.bus, &c.root, self.config.pid.unwrap(), scope).await
     }
 
     pub(in crate::ui) async fn full(&mut self) -> Result<UiSnapshot, ReadError> {
         self.ensure().await?;
-        self.full_connected().await
+        self.capture_connected(Scope::Full, "explicit_snapshot")
+            .await
     }
 
-    async fn full_connected(&mut self) -> Result<UiSnapshot, ReadError> {
+    pub(in crate::ui) async fn messages(&mut self) -> Result<UiSnapshot, ReadError> {
+        self.ensure().await?;
+        self.capture_connected(Scope::Messages, "explicit_message_capture")
+            .await
+    }
+
+    pub(in crate::ui) async fn controls(
+        &mut self,
+        reason: &'static str,
+    ) -> Result<UiSnapshot, ReadError> {
+        self.ensure().await?;
+        self.capture_connected(Scope::Navigation, reason).await
+    }
+
+    pub(in crate::ui) async fn navigation(&mut self) -> Result<UiSnapshot, ReadError> {
+        self.ensure().await?;
+        self.refresh_or_capture(Scope::Navigation, "navigate").await
+    }
+
+    async fn capture_connected(
+        &mut self,
+        scope: Scope,
+        reason: &'static str,
+    ) -> Result<UiSnapshot, ReadError> {
         // 完整重同步失败后不能重新启用之前的索引。
         self.cached = None;
         self.write_index = None;
         let start = Instant::now();
         // 采集前后的版本来自同一连接。这里不再重新发现应用或更换监听器。
-        let before = self.connected.as_ref().unwrap().invalidation.version();
-        let captured = self.capture_bound().await?;
+        let c = self.connected.as_ref().unwrap();
+        let before = c.invalidation.version();
+        let reason = if c.discovered {
+            reason
+        } else if self.generation == 1 {
+            "first_discovery"
+        } else {
+            "connection_rebuilt"
+        };
+        let mode = if scope == Scope::Navigation {
+            "control_capture"
+        } else {
+            "full_capture"
+        };
+        telemetry::Context::current().capture_path(mode, reason);
+        let captured = self.capture_bound(scope).await?;
         let c = self.connected.as_mut().unwrap();
         if c.geometry.is_none() {
             let frames: Vec<_> = captured
@@ -171,29 +213,78 @@ impl Session {
                         .ok();
             }
         }
-        let mut output = captured.snapshot.clone();
-        if !output.truncated && output.issues.is_empty() {
-            self.write_index = Some(WriteIndex {
-                captured: captured.clone(),
-                built: start,
-            });
-        }
-        // 通知在采集期间到达时，完整快照仍按原接口返回，但不能作为下一次局部读取的干净索引。
-        self.cached = if !output.truncated
-            && output.issues.is_empty()
-            && before == c.invalidation.version()
+        Ok(self.record_capture(captured, scope, mode, before, start))
+    }
+
+    async fn refresh_or_capture(
+        &mut self,
+        scope: Scope,
+        reason: &'static str,
+    ) -> Result<UiSnapshot, ReadError> {
+        let c = self.connected.as_ref().unwrap();
+        let started = Instant::now();
+        let before = c.invalidation.version();
+        let fallback_reason = if let Some(seed) = &self.write_index
+            && c.invalidation.healthy()
         {
-            Some(Cached {
-                structure_at: captured.snapshot.captured_at_unix_ms,
-                captured,
-                version: before,
-                built: start,
-            })
+            let mode = if scope == Scope::Messages {
+                "regional_capture"
+            } else {
+                "navigation"
+            };
+            telemetry::Context::current().capture_path(mode, reason);
+            match conversation_access::refresh(seed, scope).await {
+                Ok(captured)
+                    if c.invalidation.healthy()
+                        && wechat::current_conversation(&captured.snapshot).is_ok() =>
+                {
+                    return Ok(self.record_capture(captured, scope, mode, before, started));
+                }
+                // 标题与输入框尚在更新时，保留原定位，交给导航的下一轮观察。
+                Err(ReadError::ConversationNotOpened) if scope == Scope::Navigation => {
+                    return Err(ReadError::ConversationNotOpened);
+                }
+                Ok(_) => "region_unverified",
+                Err(error) => error.code(),
+            }
+        } else if c.invalidation.healthy() {
+            "locator_missing"
         } else {
-            None
+            "listener_unhealthy"
         };
-        self.annotate(&mut output, "full_capture", start);
-        Ok(output)
+        self.capture_connected(scope, fallback_reason).await
+    }
+
+    fn record_capture(
+        &mut self,
+        captured: Captured,
+        scope: Scope,
+        mode: &'static str,
+        before: u64,
+        started: Instant,
+    ) -> UiSnapshot {
+        let c = self.connected.as_mut().unwrap();
+        let mut output = captured.snapshot.clone();
+        let complete = !output.truncated && output.issues.is_empty();
+        if complete {
+            c.discovered = true;
+            self.write_index = Some(captured.clone());
+        }
+        // 只有含正文的快照可以回给后续读请求，期间收到通知的快照也不参加复用。
+        if scope == Scope::Messages {
+            self.cached = if complete && before == c.invalidation.version() {
+                Some(Cached {
+                    structure_at: captured.snapshot.captured_at_unix_ms,
+                    captured,
+                    version: before,
+                    built: started,
+                })
+            } else {
+                None
+            };
+        }
+        self.annotate(&mut output, mode, started);
+        output
     }
 
     fn annotate(&mut self, snapshot: &mut UiSnapshot, mode: &str, built: Instant) {
@@ -217,19 +308,23 @@ impl Session {
     pub(in crate::ui) async fn read(&mut self) -> Result<UiSnapshot, ReadError> {
         self.ensure().await?;
         let c = self.connected.as_ref().unwrap();
-        let Some(cached) = self.cached.as_ref().filter(|cached| {
-            cache_usable(
-                cached.built.elapsed(),
-                cached.version,
-                c.invalidation.version(),
-                c.invalidation.healthy(),
-            )
-        }) else {
-            return self.full_connected().await;
+        let Some(cached) = self.cached.as_ref() else {
+            return self
+                .refresh_or_capture(Scope::Messages, "cache_empty")
+                .await;
         };
+        if let Some(reason) = cache_rejection(
+            cached.built.elapsed(),
+            cached.version,
+            c.invalidation.version(),
+            c.invalidation.healthy(),
+        ) {
+            return self.refresh_or_capture(Scope::Messages, reason).await;
+        }
         // 两次校验都以缓存生成时的版本为准。通知可能在第一次校验通过后立即到达。
         let version = cached.version;
         let built = cached.built;
+        telemetry::Context::current().capture_path("checked_cache", "key_nodes");
         let attempt =
             telemetry::measure("check_key_nodes", checkpoints::refresh(&cached.captured)).await;
         match attempt {
@@ -244,10 +339,13 @@ impl Session {
                 self.annotate(&mut snapshot, "checked_cache", built);
                 Ok(snapshot)
             }
-            // 局部查询失败只允许转为一次完整只读采集，不能执行或重试任何 UI 动作。
-            _ => {
+            // 旧正文不再可信，先从定位索引刷新当前会话。
+            outcome => {
+                let reason = outcome
+                    .err()
+                    .map_or("cache_changed_during_check", |error| error.code());
                 self.cached = None;
-                self.full_connected().await
+                self.refresh_or_capture(Scope::Messages, reason).await
             }
         }
     }
@@ -261,7 +359,8 @@ impl Session {
         self.invalidate();
         let captured = tokio::time::timeout(Duration::from_secs(15), async {
             self.ensure().await?;
-            self.capture_bound().await
+            telemetry::Context::current().capture_path("full_capture", "draft_diagnostic");
+            self.capture_bound(Scope::Full).await
         })
         .await
         .map_err(|_| ReadError::CaptureTimedOut)??;
@@ -273,22 +372,36 @@ impl Session {
         requested: &wechat::ConversationTarget,
     ) -> Result<Option<DraftAccess>, ReadError> {
         self.ensure().await?;
-        let reusable = self.write_index.as_ref().is_some_and(|index| {
-            index.built.elapsed() < MAX_STRUCTURE_AGE
-                && self.connected.as_ref().unwrap().invalidation.healthy()
-        });
-        if reusable {
-            let captured = self.write_index.as_ref().unwrap().captured.clone();
-            if let Ok(access) = DraftAccess::open(captured, self.config.clone(), requested).await {
-                return Ok(access);
-            }
+        let c = self.connected.as_ref().unwrap();
+        // 写入定位不按年龄过期。打开访问上下文时会重新核对窗口、会话和编辑框。
+        if let Some(captured) = &self.write_index
+            && c.invalidation.healthy()
+            && let Ok(access) = DraftAccess::open(
+                captured.clone(),
+                self.config.clone(),
+                requested,
+                c.invalidation.clone(),
+                c.geometry.as_ref(),
+            )
+            .await
+        {
+            return Ok(access);
         }
-        self.full_connected().await?;
+        self.refresh_or_capture(Scope::Navigation, "draft_locator_recheck")
+            .await?;
         let captured = match &self.write_index {
-            Some(index) => index.captured.clone(),
+            Some(captured) => captured.clone(),
             None => return Err(ReadError::IncompleteSnapshot),
         };
-        DraftAccess::open(captured, self.config.clone(), requested).await
+        let c = self.connected.as_ref().unwrap();
+        DraftAccess::open(
+            captured,
+            self.config.clone(),
+            requested,
+            c.invalidation.clone(),
+            c.geometry.as_ref(),
+        )
+        .await
     }
 
     pub(in crate::ui) async fn send_access(&mut self) -> Result<SendAccess, ReadError> {
@@ -296,15 +409,31 @@ impl Session {
         if let Ok(access) = self.current_send_access() {
             return Ok(access);
         }
-        self.full_connected().await?;
+        self.capture_connected(Scope::Navigation, "send_locator_recheck")
+            .await?;
         self.current_send_access()
     }
 
-    pub(in crate::ui) fn send_updates(&self) -> Option<tokio::sync::watch::Receiver<()>> {
+    pub(in crate::ui) fn send_updates(
+        &self,
+    ) -> Option<tokio::sync::watch::Receiver<Option<EditorTextChange>>> {
         self.connected
             .as_ref()?
             .invalidation
             .subscribe_send_updates()
+    }
+
+    pub(in crate::ui) fn trace_send_deletions(
+        &self,
+        editor: &SendEditor,
+        pressed_at: Arc<OnceLock<Instant>>,
+        text_utf16: usize,
+    ) -> Option<DeleteTraceGuard> {
+        editor.trace_deletions(
+            &self.connected.as_ref()?.invalidation,
+            pressed_at,
+            text_utf16,
+        )
     }
 
     pub(in crate::ui) fn current_send_editor(
@@ -315,7 +444,7 @@ impl Session {
             .write_index
             .as_ref()
             .ok_or(ReadError::SendControlUnavailable)?;
-        SendEditor::new(&index.captured, &self.config, editor)
+        SendEditor::new(index, &self.config, editor)
     }
 
     pub(in crate::ui) fn current_send_access(&self) -> Result<SendAccess, ReadError> {
@@ -327,13 +456,12 @@ impl Session {
             .connected
             .as_ref()
             .ok_or(ReadError::AccessibilityUnavailable)?;
-        if index.built.elapsed() >= MAX_STRUCTURE_AGE || !connected.invalidation.healthy() {
+        if !connected.invalidation.healthy() {
             return Err(ReadError::IncompleteSnapshot);
         }
         SendAccess::new(
-            index.captured.clone(),
+            index.clone(),
             self.config.clone(),
-            index.built,
             connected.invalidation.clone(),
         )
     }
@@ -350,7 +478,24 @@ impl Session {
 }
 
 fn cache_usable(age: Duration, captured: u64, current: u64, healthy: bool) -> bool {
-    healthy && age < MAX_STRUCTURE_AGE && captured == current
+    cache_rejection(age, captured, current, healthy).is_none()
+}
+
+fn cache_rejection(
+    age: Duration,
+    captured: u64,
+    current: u64,
+    healthy: bool,
+) -> Option<&'static str> {
+    if !healthy {
+        Some("listener_unhealthy")
+    } else if captured != current {
+        Some("cache_invalidated")
+    } else if age >= MAX_STRUCTURE_AGE {
+        Some("cache_expired")
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -390,7 +535,8 @@ mod tests {
     #[ignore = "manual same-user live WeChat query-only lifecycle acceptance"]
     async fn live_state_reconnect() {
         let mut session = Session::new(UiConfig::from_env().unwrap());
-        let first = session.full().await.unwrap();
+        session.full().await.unwrap();
+        let first = session.read().await.unwrap();
         let baseline = wechat::read_current(&first, 100).unwrap();
         assert!(
             baseline.chat == "文件传输助手",
@@ -406,13 +552,45 @@ mod tests {
         session.invalidate_messages();
         assert!(session.cached.is_none());
         assert!(session.write_index.is_some());
-        // 只取得草稿访问上下文，验证定位复用与实时空草稿读取，不调用写方法。
+        let first_revision = session.revision;
+        tokio::time::sleep(MAX_STRUCTURE_AGE + Duration::from_millis(100)).await;
+        // 超过消息缓存的有效期后，草稿与发送仍应使用原索引。此处仅取得访问上下文。
         assert!(
             session
                 .draft_target(&wechat::ConversationTarget::FileTransfer {})
                 .await
                 .unwrap()
                 .is_some()
+        );
+        assert!(session.current_send_access().is_ok());
+        assert_eq!(session.revision, first_revision, "write index was rebuilt");
+        let navigation = session.navigation().await.unwrap();
+        let list = wechat::current_conversation(&navigation).unwrap().list;
+        assert_eq!(navigation.observation.as_ref().unwrap().mode, "navigation");
+        assert!(
+            !navigation
+                .nodes
+                .iter()
+                .any(|node| node.parent == Some(list.id))
+        );
+        assert!(session.cached.is_none());
+        let after_navigation = session.read().await.unwrap();
+        assert_eq!(
+            after_navigation.observation.as_ref().unwrap().mode,
+            "regional_capture"
+        );
+        let current = wechat::read_current(&after_navigation, 100).unwrap();
+        assert_eq!(
+            baseline
+                .items
+                .iter()
+                .map(|item| &item.text)
+                .collect::<Vec<_>>(),
+            current
+                .items
+                .iter()
+                .map(|item| &item.text)
+                .collect::<Vec<_>>(),
         );
         // 主动停止自己的事件订阅，不触碰微信进程。恢复前必须整体重新同步。
         if let Some(events) = session.connected.as_mut().unwrap()._events.take() {

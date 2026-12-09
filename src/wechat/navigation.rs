@@ -7,7 +7,7 @@ use super::{
 use crate::{
     error::ReadError,
     login::{self, LoginState},
-    model::{CurrentMessages, UiSnapshot},
+    model::{CurrentMessages, UiNode, UiSnapshot},
     ui::Target,
 };
 
@@ -35,20 +35,7 @@ pub(crate) fn select(
         LoginState::Unknown => return Err(ReadError::LoginUnknown),
         _ => return Err(ReadError::WechatNotLoggedIn),
     }
-    let lists: Vec<_> = snapshot
-        .nodes
-        .iter()
-        .filter(|n| {
-            n.role == "list"
-                && ["会话", "Chats"].contains(&n.name.as_str())
-                && snapshot.is_visible(n)
-                && !n.name_truncated
-        })
-        .collect();
-    let list = match lists.as_slice() {
-        [list] => *list,
-        _ => return Err(ReadError::AmbiguousConversation),
-    };
+    let list = sidebar(snapshot)?;
     let frame = snapshot
         .frame_of(list)
         .and_then(|id| snapshot.node(id))
@@ -99,11 +86,27 @@ pub(crate) fn select(
     })
 }
 
+pub(crate) fn sidebar(snapshot: &UiSnapshot) -> Result<&UiNode, ReadError> {
+    let mut lists = snapshot
+        .nodes
+        .iter()
+        .filter(|n| is_sidebar(n) && snapshot.is_visible(n));
+    let list = lists.next().ok_or(ReadError::AmbiguousConversation)?;
+    if lists.next().is_some() {
+        return Err(ReadError::AmbiguousConversation);
+    }
+    Ok(list)
+}
+
+pub(crate) fn is_sidebar(node: &UiNode) -> bool {
+    node.role == "list" && ["会话", "Chats"].contains(&node.name.as_str()) && !node.name_truncated
+}
+
 fn title(name: &str) -> &str {
     name.split('\n').next().unwrap_or("")
 }
 
-fn matches_title(target: &ConversationTarget, title: &str) -> bool {
+pub(crate) fn matches_title(target: &ConversationTarget, title: &str) -> bool {
     match target {
         ConversationTarget::FileTransfer {} => ["文件传输助手", "File Transfer"].contains(&title),
         ConversationTarget::Name { name } => name == title,
@@ -160,7 +163,7 @@ mod tests {
             let selected = select(&snapshot, &target).unwrap();
             let messages = read_selected(&snapshot, &selected, 20).unwrap();
             assert_eq!(messages.chat, name);
-            assert_eq!(messages.scope, "visible");
+            assert_eq!(messages.scope, "loaded");
             assert_eq!(messages.items.len(), count);
             let tail = read_selected(&snapshot, &selected, 2).unwrap();
             assert!(tail.limited);

@@ -25,9 +25,8 @@ use x11rb::{
 
 type XConnection = RustConnection<DeadlineStream>;
 
-// 给按下/释放留出可观察的间隔。延迟由 XTEST 在服务器执行，两个事件仍一起提交；
-// 不能改成客户端先 sleep 再发送释放，否则中途失败可能遗留按住状态。
-const CLICK_HOLD_MS: u32 = 20;
+mod clipboard;
+pub(super) use clipboard::ImageClipboard;
 
 // 截止时间属于整条连接，握手、读写和多轮 poll 共用预算，不能每次等待读写时重置。
 struct DeadlineStream {
@@ -342,7 +341,13 @@ impl Desktop {
     }
 }
 
-pub(super) fn focus(config: &UiConfig, target: &Target) -> Result<(), ReadError> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct FocusedWindow {
+    id: Window,
+    geometry: Rect,
+}
+
+pub(super) fn focus(config: &UiConfig, target: &Target) -> Result<FocusedWindow, ReadError> {
     let desktop = Desktop::connect(config, target)?;
     // 通过窗口管理器请求激活，随后观察活动窗口属性；请求成功不等于焦点已切换完成。
     let event = ClientMessageEvent::new(
@@ -369,7 +374,10 @@ pub(super) fn focus(config: &UiConfig, target: &Target) -> Result<(), ReadError>
             .first()
             == Some(&desktop.window)
         {
-            return Ok(());
+            return Ok(FocusedWindow {
+                id: desktop.window,
+                geometry: desktop.physical,
+            });
         }
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -379,9 +387,16 @@ pub(super) fn focus(config: &UiConfig, target: &Target) -> Result<(), ReadError>
 pub(super) fn click(
     config: &UiConfig,
     target: &Target,
-    before_press: impl FnOnce(),
+    release_delay_ms: u32,
+    focused: Option<FocusedWindow>,
+    before_press: impl FnOnce() -> Result<(), ReadError>,
 ) -> Result<(), ReadError> {
     let desktop = Desktop::connect(config, target)?;
+    if focused
+        .is_some_and(|window| window.id != desktop.window || window.geometry != desktop.physical)
+    {
+        return Err(ReadError::WindowChanged);
+    }
     let area = map_bounds(target.frame, target.bounds, desktop.physical)?;
     desktop.unobscured(area)?;
     if desktop
@@ -415,8 +430,8 @@ pub(super) fn click(
         .map_err(changed)?
         .check()
         .map_err(changed)?;
-    // 先提交成对的按下和释放，再等待确认，避免按下请求的回复卡住后无法发出释放。
-    before_press();
+    // 成对提交按下和释放，由 XTEST 在服务器安排释放时机，再等待两条请求的确认。
+    before_press()?;
     let press =
         desktop
             .connection
@@ -424,7 +439,7 @@ pub(super) fn click(
     let release = desktop.connection.xtest_fake_input(
         BUTTON_RELEASE_EVENT,
         1,
-        CLICK_HOLD_MS,
+        release_delay_ms,
         desktop.root,
         0,
         0,
@@ -612,6 +627,7 @@ fn rgb_pixels(
 // 从建立起算的 8 秒截止时间，不能因后台监听而取消执行操作的时间限制。
 pub(super) struct GeometryWatch {
     stop: Arc<AtomicBool>,
+    last_window: Arc<Mutex<FocusedWindow>>,
 }
 impl GeometryWatch {
     pub(super) async fn start(
@@ -622,7 +638,7 @@ impl GeometryWatch {
         let context = crate::telemetry::Context::current();
         let desktop = tokio::task::spawn_blocking(move || {
             context.sync_scope(|| {
-                let desktop = Desktop::connect(&config, &target)?;
+                let mut desktop = Desktop::connect(&config, &target)?;
                 desktop
                     .connection
                     .change_window_attributes(
@@ -645,6 +661,8 @@ impl GeometryWatch {
                     .check()
                     .map_err(unavailable)?;
                 desktop.connection.flush().map_err(unavailable)?;
+                // 订阅建立后才记录供发送复用的矩形，期间的后续移动也会进入事件队列。
+                desktop.physical = desktop.geometry(desktop.window)?;
                 Ok::<_, ReadError>(desktop)
             })
         })
@@ -652,6 +670,11 @@ impl GeometryWatch {
         .map_err(|_| ReadError::X11Unavailable)??;
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = stop.clone();
+        let last_window = Arc::new(Mutex::new(FocusedWindow {
+            id: desktop.window,
+            geometry: desktop.physical,
+        }));
+        let observed_window = last_window.clone();
         state.geometry_healthy.store(true, Ordering::Release);
         std::thread::spawn(move || {
             while !stopping.load(Ordering::Acquire) {
@@ -670,12 +693,26 @@ impl GeometryWatch {
                         if matches!(
                             event,
                             Event::ConfigureNotify(_)
+                                | Event::CreateNotify(_)
                                 | Event::MapNotify(_)
                                 | Event::UnmapNotify(_)
                                 | Event::DestroyNotify(_)
                                 | Event::ReparentNotify(_)
-                                | Event::PropertyNotify(_)
                         ) {
+                            state.window_changed();
+                            if matches!(&event,
+                                Event::ConfigureNotify(e)
+                                    if e.window == desktop.window || e.window == desktop.top
+                            ) {
+                                let Ok(geometry) = desktop.geometry(desktop.window) else {
+                                    break;
+                                };
+                                observed_window
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .geometry = geometry;
+                            }
+                        } else if matches!(event, Event::PropertyNotify(_)) {
                             state.changed();
                         }
                     }
@@ -685,7 +722,11 @@ impl GeometryWatch {
             }
             state.geometry_lost();
         });
-        Ok(Self { stop })
+        Ok(Self { stop, last_window })
+    }
+
+    pub(super) fn last_window(&self) -> FocusedWindow {
+        *self.last_window.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 impl Drop for GeometryWatch {

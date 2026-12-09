@@ -1,16 +1,24 @@
 // SPDX-License-Identifier: MIT
 
-use super::object::read_node;
+use super::object::{read_message_row, read_node};
 use crate::{
     error::ReadError,
     model::{CaptureIssue, MAX_DEPTH, MAX_NODES, UiSnapshot},
     telemetry::{self, Stage},
+    wechat,
 };
 use atspi::{ObjectRefOwned, zbus::Connection};
 use std::{
     collections::HashSet,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Scope {
+    Full,
+    Navigation,
+    Messages,
+}
 
 // 连接和对象引用保留在实例内部，绝不把 D-Bus 引用作为 HTTP 控件 ID 暴露。
 #[derive(Clone)]
@@ -25,6 +33,7 @@ pub(super) async fn capture_on(
     bus: &Connection,
     root: &ObjectRefOwned,
     pid: u32,
+    scope: Scope,
 ) -> Result<Captured, ReadError> {
     telemetry::measure("capture_bound", async {
         let started = Instant::now();
@@ -71,7 +80,24 @@ pub(super) async fn capture_on(
                 });
                 continue;
             }
-            match read_node(bus, &object, snapshot.nodes.len(), parent).await {
+            let parent_node = parent.and_then(|id| snapshot.node(id));
+            let control = match parent_node {
+                None => "application_root",
+                Some(node) if node.role == "application" => "window_candidate",
+                Some(node) if wechat::is_messages_list(node) => "message_row",
+                Some(node) if wechat::navigation::is_sidebar(node) => "sidebar_row",
+                _ => "discovery_node",
+            };
+            let id = snapshot.nodes.len();
+            let node = match parent_node {
+                Some(list) if scope == Scope::Messages && wechat::is_messages_list(list) => {
+                    read_message_row(bus, &object, id, list.id)
+                        .await
+                        .map(|row| row.map(|row| (row, Vec::new())))
+                }
+                _ => read_node(bus, &object, id, parent, scope, control).await,
+            };
+            match node {
                 Ok(Some((node, children))) => {
                     let id = node.id;
                     snapshot.nodes.push(node);

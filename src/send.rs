@@ -115,13 +115,28 @@ pub(crate) fn plan(
     })
 }
 
-pub(crate) fn accepted(chat: String, text: &str, captured_at_unix_ms: u64) -> SendResult {
+pub(crate) enum Confirmation {
+    Readback,
+    #[cfg(any(target_os = "linux", test))]
+    DeleteEvent,
+}
+
+pub(crate) fn accepted(
+    chat: String,
+    text: &str,
+    captured_at_unix_ms: u64,
+    confirmation: Confirmation,
+) -> SendResult {
     SendResult {
         state: "accepted_by_ui",
         chat,
         text_chars: text.chars().count(),
         captured_at_unix_ms,
-        confirmation_source: "ui_editor_cleared",
+        confirmation_source: match confirmation {
+            Confirmation::Readback => "ui_editor_cleared",
+            #[cfg(any(target_os = "linux", test))]
+            Confirmation::DeleteEvent => "ui_editor_delete_event",
+        },
     }
 }
 
@@ -206,17 +221,22 @@ mod tests {
 
     #[test]
     fn accepted_response_reports_editor_clearance() {
-        let result = accepted("文件传输助手".into(), "测试🙂", 42);
-        assert_eq!(
-            serde_json::to_value(result).unwrap(),
-            serde_json::json!({
-                "state": "accepted_by_ui",
-                "chat": "文件传输助手",
-                "text_chars": 3,
-                "captured_at_unix_ms": 42,
-                "confirmation_source": "ui_editor_cleared"
-            })
-        );
+        for (confirmation, source) in [
+            (Confirmation::Readback, "ui_editor_cleared"),
+            (Confirmation::DeleteEvent, "ui_editor_delete_event"),
+        ] {
+            let result = accepted("文件传输助手".into(), "测试🙂", 42, confirmation);
+            assert_eq!(
+                serde_json::to_value(result).unwrap(),
+                serde_json::json!({
+                    "state": "accepted_by_ui",
+                    "chat": "文件传输助手",
+                    "text_chars": 3,
+                    "captured_at_unix_ms": 42,
+                    "confirmation_source": source
+                })
+            );
+        }
     }
 
     #[test]

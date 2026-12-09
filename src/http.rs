@@ -2,9 +2,10 @@
 
 use axum::{
     Json, Router,
+    body::Bytes,
     extract::{
-        Query, State,
-        rejection::{JsonRejection, QueryRejection},
+        DefaultBodyLimit, Query, State,
+        rejection::{BytesRejection, JsonRejection, QueryRejection},
     },
     http::{StatusCode, header},
     response::{IntoResponse, Response},
@@ -15,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     draft::DraftRequest,
     error::ReadError,
+    image_send::{ImageRequest, MAX_IMAGE_BYTES},
     login::{LoginRequest, LoginResult, LoginStatus},
     model::{CurrentMessages, UiSnapshot},
     send::SendRequest,
@@ -34,6 +36,10 @@ pub(crate) fn routes(ui: UiService) -> Router {
         .route("/v1/messages/read", post(read_messages))
         .route("/v1/messages/draft", post(prepare_draft))
         .route("/v1/messages/send", post(send_message))
+        .route(
+            "/v1/messages/send-image",
+            post(send_image).layer(DefaultBodyLimit::max(MAX_IMAGE_BYTES)),
+        )
         .route("/v1/wechat/login/status", get(login_status))
         .route("/v1/wechat/login/qr", get(login_qr))
         .route("/v1/wechat/login/start", post(start_login))
@@ -162,9 +168,29 @@ async fn send_message(
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(result)))
 }
 
+async fn send_image(
+    State(ui): State<UiService>,
+    target: Result<Query<wechat::ConversationTarget>, QueryRejection>,
+    bytes: Result<Bytes, BytesRejection>,
+) -> Result<impl IntoResponse, ReadError> {
+    let Query(target) = target.map_err(|_| ReadError::InvalidImage)?;
+    let bytes = bytes.map_err(|error| {
+        if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            ReadError::ImageTooLarge
+        } else {
+            ReadError::InvalidImage
+        }
+    })?;
+    let request = ImageRequest::new(target, bytes)?;
+    let result = ui.send_image(request).await?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(result)))
+}
+
 impl IntoResponse for ReadError {
     fn into_response(self) -> Response {
         let status = match self {
+            Self::ImageTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::UnsupportedImage => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             Self::UnsupportedPlatform => StatusCode::NOT_IMPLEMENTED,
             Self::ProcessNotFound | Self::TargetNotFound => StatusCode::NOT_FOUND,
             Self::AmbiguousProcesses
@@ -183,6 +209,7 @@ impl IntoResponse for ReadError {
             | Self::DraftNotEmpty
             | Self::DraftEditorUnavailable
             | Self::DraftOutcomeUnknown
+            | Self::ImagePrepareUnknown
             | Self::SendControlUnavailable
             | Self::SendOutcomeUnknown => StatusCode::CONFLICT,
             Self::CaptureTimedOut => StatusCode::GATEWAY_TIMEOUT,
@@ -191,6 +218,7 @@ impl IntoResponse for ReadError {
             | Self::InvalidReadRequest
             | Self::InvalidDraftRequest
             | Self::InvalidSendRequest => StatusCode::BAD_REQUEST,
+            Self::InvalidImage => StatusCode::BAD_REQUEST,
             Self::Busy => StatusCode::TOO_MANY_REQUESTS,
             Self::SessionUnavailable
             | Self::AccessibilityUnavailable

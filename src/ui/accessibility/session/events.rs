@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: MIT
-use crate::{error::ReadError, ui::invalidation::Invalidation};
+use crate::{
+    error::ReadError,
+    telemetry,
+    ui::invalidation::{EditorTextChange, Invalidation},
+};
 use atspi::{
     ObjectRefOwned,
     events::{EventBodyBorrowed, EventBodyQtBorrowed},
@@ -7,7 +11,10 @@ use atspi::{
     zbus::{Connection, MatchRule, Message, MessageStream, message::Type},
 };
 use futures_lite::StreamExt;
-use std::sync::{Arc, atomic::Ordering};
+use std::{
+    sync::{Arc, atomic::Ordering},
+    time::Instant,
+};
 use tokio::sync::oneshot;
 
 pub(super) struct EventWatch {
@@ -39,15 +46,28 @@ impl EventWatch {
         // 不把“只添加 D-Bus match、没有成功注册”伪报成健康的事件监听。
         let mut registered = Vec::new();
         for event in ["object", "window", "focus"] {
-            if registry.register_event(event).await.is_err() {
+            if telemetry::bus_call(
+                "registry",
+                "Registry.RegisterEvent",
+                registry.register_event(event),
+            )
+            .await
+            .is_err()
+            {
                 for event in registered {
-                    let _ = registry.deregister_event(event).await;
+                    let _ = telemetry::bus_call(
+                        "registry",
+                        "Registry.DeregisterEvent",
+                        registry.deregister_event(event),
+                    )
+                    .await;
                 }
                 return Err(ReadError::AccessibilityUnavailable);
             }
             registered.push(event);
         }
         let registry_bus = bus.clone();
+        let root = root.clone();
         let (stop, mut stopped) = oneshot::channel();
         state.events_healthy.store(true, Ordering::Release);
         let task = tokio::spawn(async move {
@@ -59,9 +79,20 @@ impl EventWatch {
                         Some(Ok(message))=> {
                             let header=message.header();
                             if header.interface().is_some_and(|i|i.as_str().starts_with("org.a11y.atspi.Event.") || i.as_str()=="org.a11y.atspi.Cache") {
-                                state.changed();
-                                if state.has_send_waiters() && wakes_send_observation(&message) {
-                                    state.notify_send_update();
+                                if changes_window(&message, &root) {
+                                    state.window_changed();
+                                } else {
+                                    state.changed();
+                                }
+                                if state.has_image_waiters()
+                                    && let Some(insertion) = editor_text_change(&message, "insert")
+                                {
+                                    state.notify_image_insert(insertion);
+                                }
+                                if state.has_send_waiters()
+                                    && let Some(deletion) = editor_deletion(&message)
+                                {
+                                    state.notify_send_update(deletion);
                                 }
                             }
                         }
@@ -92,7 +123,36 @@ impl EventWatch {
     }
 }
 
-fn wakes_send_observation(message: &Message) -> bool {
+fn changes_window(message: &Message, root: &ObjectRefOwned) -> bool {
+    let header = message.header();
+    match (
+        header.interface().map(|value| value.as_str()),
+        header.member().map(|value| value.as_str()),
+    ) {
+        (Some("org.a11y.atspi.Event.Object"), Some("ChildrenChanged")) => header
+            .path()
+            .is_some_and(|path| path.as_str() == root.path_as_str()),
+        (Some("org.a11y.atspi.Event.Window"), Some(member)) => matches!(
+            member,
+            "Create"
+                | "Destroy"
+                | "Close"
+                | "Resize"
+                | "Move"
+                | "Minimize"
+                | "Restore"
+                | "Maximize"
+        ),
+        _ => false,
+    }
+}
+
+fn editor_deletion(message: &Message) -> Option<EditorTextChange> {
+    editor_text_change(message, "delete")
+}
+
+fn editor_text_change(message: &Message, expected_kind: &str) -> Option<EditorTextChange> {
+    let received_at = Instant::now();
     let header = message.header();
     if !header
         .interface()
@@ -101,17 +161,28 @@ fn wakes_send_observation(message: &Message) -> bool {
             .member()
             .is_some_and(|name| name.as_str() == "TextChanged")
     {
-        return false;
+        return None;
     }
-    // 只使用事件种类，不保存正文、对象或 payload。Qt 与标准 AT-SPI 的签名最后一项不同。
+    // Qt 与标准 AT-SPI 的签名最后一项不同。仅记录对象身份和删除范围。
     let body = message.body();
-    body.deserialize::<EventBodyQtBorrowed<'_>>()
-        .map(|event| event.kind)
+    let (kind, offset, length) = body
+        .deserialize::<EventBodyQtBorrowed<'_>>()
+        .map(|event| (event.kind, event.detail1, event.detail2))
         .or_else(|_| {
             body.deserialize::<EventBodyBorrowed<'_>>()
-                .map(|event| event.kind)
+                .map(|event| (event.kind, event.detail1, event.detail2))
         })
-        .is_ok_and(|detail| detail == "delete")
+        .ok()?;
+    if kind != expected_kind {
+        return None;
+    }
+    Some(EditorTextChange {
+        sender: header.sender()?.as_str().to_owned(),
+        path: header.path()?.as_str().to_owned(),
+        offset,
+        length,
+        received_at,
+    })
 }
 
 impl Drop for EventWatch {
@@ -129,7 +200,41 @@ mod tests {
     use atspi::events::{EventBodyOwned, EventBodyQtOwned};
 
     #[test]
-    fn qt_and_standard_signals_wake_only_for_relevant_details() {
+    fn normal_draft_and_focus_notifications_preserve_the_window_observation() {
+        let root = ObjectRefOwned::from_static_str_unchecked(":1.5", "/app");
+        for (path, interface, member, expected) in [
+            (
+                "/app",
+                "org.a11y.atspi.Event.Object",
+                "ChildrenChanged",
+                true,
+            ),
+            (
+                "/editor",
+                "org.a11y.atspi.Event.Object",
+                "ChildrenChanged",
+                false,
+            ),
+            (
+                "/editor",
+                "org.a11y.atspi.Event.Object",
+                "TextChanged",
+                false,
+            ),
+            ("/window", "org.a11y.atspi.Event.Window", "Activate", false),
+            ("/window", "org.a11y.atspi.Event.Window", "Create", true),
+            ("/window", "org.a11y.atspi.Event.Window", "Destroy", true),
+        ] {
+            let message = Message::signal(path, interface, member)
+                .unwrap()
+                .build(&())
+                .unwrap();
+            assert_eq!(changes_window(&message, &root), expected);
+        }
+    }
+
+    #[test]
+    fn qt_and_standard_signals_keep_the_editor_and_deleted_range() {
         for (member, detail, expected) in [
             ("StateChanged", "showing", false),
             ("StateChanged", "selected", false),
@@ -137,20 +242,36 @@ mod tests {
             ("TextChanged", "insert", false),
             ("PropertyChange", "accessible-name", false),
         ] {
-            let signal =
-                || Message::signal("/event", "org.a11y.atspi.Event.Object", member).unwrap();
+            let signal = || {
+                Message::signal("/editor", "org.a11y.atspi.Event.Object", member)
+                    .unwrap()
+                    .sender(":1.5")
+                    .unwrap()
+            };
             let mut qt = EventBodyQtOwned::default();
             qt.kind = detail.into();
-            assert_eq!(
-                wakes_send_observation(&signal().build(&qt).unwrap()),
-                expected
-            );
+            qt.detail2 = 14;
             let mut standard = EventBodyOwned::default();
             standard.kind = detail.into();
-            assert_eq!(
-                wakes_send_observation(&signal().build(&standard).unwrap()),
-                expected
-            );
+            standard.detail2 = 14;
+            for signal in [
+                signal().build(&qt).unwrap(),
+                signal().build(&standard).unwrap(),
+            ] {
+                let deletion = editor_deletion(&signal);
+                assert_eq!(deletion.is_some(), expected);
+                let insertion = editor_text_change(&signal, "insert");
+                assert_eq!(
+                    insertion.is_some(),
+                    member == "TextChanged" && detail == "insert"
+                );
+                if let Some(deletion) = deletion {
+                    assert_eq!(deletion.sender, ":1.5");
+                    assert_eq!(deletion.path, "/editor");
+                    assert_eq!(deletion.offset, 0);
+                    assert_eq!(deletion.length, 14);
+                }
+            }
         }
     }
 }

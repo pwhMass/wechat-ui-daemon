@@ -3,6 +3,7 @@
 pub mod draft;
 pub mod error;
 pub mod http;
+pub mod image_send;
 #[cfg(target_os = "linux")]
 mod linux_process;
 pub mod login;

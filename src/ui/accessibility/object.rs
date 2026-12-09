@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: MIT
 
+use super::capture::Scope;
 use crate::{
     model::{Rect, UiNode, UiState},
-    telemetry,
+    telemetry, wechat,
 };
 use atspi::{
-    CoordType, Interface, ObjectRefOwned, State,
+    CoordType, Interface, ObjectRefOwned, Role, State,
     proxy::{accessible::AccessibleProxy, component::ComponentProxy, text::TextProxy},
     zbus::{self, Connection, proxy::CacheProperties},
 };
@@ -25,11 +26,23 @@ pub(super) async fn read_node(
     object: &ObjectRefOwned,
     id: usize,
     parent: Option<usize>,
+    scope: Scope,
+    control: &'static str,
 ) -> Result<Option<(UiNode, Vec<ObjectRefOwned>)>, zbus::Error> {
-    let Some((node, proxy)) = read_node_properties(bus, object, id, parent, true).await? else {
+    let Some((node, proxy)) = read_node_properties(bus, object, id, parent, true, control).await?
+    else {
         return Ok(None);
     };
-    let children = telemetry::node_call(proxy.get_children()).await?;
+    let skip_children = match scope {
+        Scope::Navigation => wechat::is_messages_list(&node),
+        Scope::Messages => wechat::navigation::is_sidebar(&node),
+        Scope::Full => false,
+    };
+    let children = if skip_children {
+        Vec::new()
+    } else {
+        telemetry::node_call(control, "Accessible.GetChildren", proxy.get_children()).await?
+    };
     Ok(Some((node, children)))
 }
 
@@ -39,21 +52,25 @@ pub(super) async fn read_node_properties<'a>(
     id: usize,
     parent: Option<usize>,
     read_body: bool,
+    control: &'static str,
 ) -> Result<Option<(UiNode, AccessibleProxy<'a>)>, zbus::Error> {
     if object.name().is_none() {
         return Ok(None);
     }
     let proxy = accessible_proxy(bus, object).await?;
-    let role = telemetry::node_call(proxy.get_role()).await?.to_string();
-    let state = read_state(&proxy).await?;
+    let role = telemetry::node_call(control, "Accessible.GetRole", proxy.get_role())
+        .await?
+        .to_string();
+    let state = read_state(&proxy, control).await?;
     // None 表示正常跳过隐藏分支，Err 才是读取失败；失败会写入 issues，防止误报完整快照。
     // application 是逻辑根，即使它本身没有普通控件的可见状态，也需要继续遍历。
     if state.defunct || (role != "application" && (!state.showing || !state.visible)) {
         return Ok(None);
     }
-    let interfaces = telemetry::node_call(proxy.get_interfaces()).await?;
+    let interfaces =
+        telemetry::node_call(control, "Accessible.GetInterfaces", proxy.get_interfaces()).await?;
     let bounds = if interfaces.contains(Interface::Component) {
-        let bounds = read_screen_bounds(bus, object).await?;
+        let bounds = read_screen_bounds(bus, object, control).await?;
         if role != "application" && !bounds.has_area() {
             return Ok(None);
         }
@@ -61,9 +78,10 @@ pub(super) async fn read_node_properties<'a>(
     } else {
         None
     };
-    let (name, name_truncated) = capped(telemetry::node_call(proxy.name()).await?);
+    let (name, name_truncated) =
+        capped(telemetry::node_call(control, "Accessible.Name", proxy.name()).await?);
     let (text, text_truncated) = if read_body && interfaces.contains(Interface::Text) {
-        read_text(bus, object).await?
+        read_text(bus, object, control).await?
     } else {
         (None, false)
     };
@@ -87,14 +105,66 @@ pub(super) async fn read_node_properties<'a>(
     )))
 }
 
+pub(super) async fn read_message_row(
+    bus: &Connection,
+    object: &ObjectRefOwned,
+    id: usize,
+    parent: usize,
+) -> Result<Option<UiNode>, zbus::Error> {
+    let control = "message_row";
+    let proxy = accessible_proxy(bus, object).await?;
+    let role = telemetry::node_call(control, "Accessible.GetRole", proxy.get_role()).await?;
+    if role != Role::ListItem {
+        return Ok(None);
+    }
+    let state = read_state(&proxy, control).await?;
+    if state.defunct {
+        return Ok(None);
+    }
+    let (name, name_truncated) =
+        capped(telemetry::node_call(control, "Accessible.Name", proxy.name()).await?);
+    // 微信通常把文字放在 Name；仅在这里没有文字时探测 Text 接口。
+    let (text, text_truncated) = if name.is_empty()
+        && telemetry::node_call(control, "Accessible.GetInterfaces", proxy.get_interfaces())
+            .await?
+            .contains(Interface::Text)
+    {
+        read_text(bus, object, control).await?
+    } else {
+        (None, false)
+    };
+    Ok(Some(UiNode {
+        id,
+        parent: Some(parent),
+        role: role.to_string(),
+        name,
+        name_truncated,
+        bounds: None,
+        state,
+        interfaces: Vec::new(),
+        text,
+        text_truncated,
+    }))
+}
+
 pub(super) async fn read_text(
     bus: &Connection,
     object: &ObjectRefOwned,
+    control: &'static str,
 ) -> Result<(Option<String>, bool), zbus::Error> {
     let text = text_proxy(bus, object).await?;
-    let count = telemetry::node_call(text.character_count()).await?.max(0) as usize;
+    let count = telemetry::node_call(control, "Text.CharacterCount", text.character_count())
+        .await?
+        .max(0) as usize;
     let body = if count > 0 {
-        Some(telemetry::node_call(text.get_text(0, count.min(MAX_TEXT_CHARS) as i32)).await?)
+        Some(
+            telemetry::node_call(
+                control,
+                "Text.GetText",
+                text.get_text(0, count.min(MAX_TEXT_CHARS) as i32),
+            )
+            .await?,
+        )
     } else {
         None
     };
@@ -121,17 +191,19 @@ pub(super) async fn text_proxy<'a>(
 pub(super) async fn read_children(
     bus: &Connection,
     object: &ObjectRefOwned,
+    control: &'static str,
 ) -> Result<Vec<ObjectRefOwned>, zbus::Error> {
     let proxy = accessible_proxy(bus, object).await?;
-    telemetry::node_call(proxy.get_children()).await
+    telemetry::node_call(control, "Accessible.GetChildren", proxy.get_children()).await
 }
 
 pub(super) async fn read_name(
     bus: &Connection,
     object: &ObjectRefOwned,
+    control: &'static str,
 ) -> Result<String, zbus::Error> {
     let proxy = accessible_proxy(bus, object).await?;
-    telemetry::node_call(proxy.name()).await
+    telemetry::node_call(control, "Accessible.Name", proxy.name()).await
 }
 
 pub(super) async fn accessible_proxy<'a>(
@@ -149,8 +221,11 @@ pub(super) async fn accessible_proxy<'a>(
         .await
 }
 
-pub(super) async fn read_state(proxy: &AccessibleProxy<'_>) -> Result<UiState, zbus::Error> {
-    let states = telemetry::node_call(proxy.get_state()).await?;
+pub(super) async fn read_state(
+    proxy: &AccessibleProxy<'_>,
+    control: &'static str,
+) -> Result<UiState, zbus::Error> {
+    let states = telemetry::node_call(control, "Accessible.GetState", proxy.get_state()).await?;
     Ok(UiState {
         showing: states.contains(State::Showing),
         visible: states.contains(State::Visible),
@@ -164,6 +239,7 @@ pub(super) async fn read_state(proxy: &AccessibleProxy<'_>) -> Result<UiState, z
 pub(super) async fn read_screen_bounds(
     bus: &Connection,
     object: &ObjectRefOwned,
+    control: &'static str,
 ) -> Result<Rect, zbus::Error> {
     let component = ComponentProxy::builder(bus)
         .destination(
@@ -176,8 +252,12 @@ pub(super) async fn read_screen_bounds(
         .cache_properties(CacheProperties::No)
         .build()
         .await?;
-    let (x, y, width, height) =
-        telemetry::node_call(component.get_extents(CoordType::Screen)).await?;
+    let (x, y, width, height) = telemetry::node_call(
+        control,
+        "Component.GetExtents",
+        component.get_extents(CoordType::Screen),
+    )
+    .await?;
     Ok(Rect {
         x,
         y,
@@ -186,18 +266,19 @@ pub(super) async fn read_screen_bounds(
     })
 }
 
-/// 发送按钮的直接父容器只用于核对可见性和裁切矩形。
-pub(super) async fn read_container(
+/// 按已知对象引用刷新可见状态和屏幕矩形，角色及接口沿用索引。
+pub(super) async fn refresh_visible_node(
     bus: &Connection,
     object: &ObjectRefOwned,
     old: &UiNode,
+    control: &'static str,
 ) -> Result<Option<UiNode>, zbus::Error> {
     let proxy = accessible_proxy(bus, object).await?;
-    let state = read_state(&proxy).await?;
+    let state = read_state(&proxy, control).await?;
     if state.defunct || !state.showing || !state.visible {
         return Ok(None);
     }
-    let bounds = read_screen_bounds(bus, object).await?;
+    let bounds = read_screen_bounds(bus, object, control).await?;
     if !bounds.has_area() {
         return Ok(None);
     }

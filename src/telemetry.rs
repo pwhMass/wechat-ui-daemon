@@ -29,6 +29,8 @@ struct Stats {
     nodes: u64,
     issues: u64,
     truncated: bool,
+    dbus_calls: u64,
+    dbus_errors: u64,
     node_dbus_calls: u64,
     node_dbus_errors: u64,
     node_dbus_ms: f64,
@@ -45,6 +47,7 @@ pub(crate) struct Context {
     run_id: String,
     case_id: String,
     client_request_id: String,
+    started: Instant,
     enabled: bool,
     stats: Arc<Mutex<Stats>>,
 }
@@ -67,6 +70,7 @@ impl Context {
             run_id,
             case_id,
             client_request_id,
+            started: Instant::now(),
             enabled: tracing::enabled!(target: "wechat_ui_daemon::telemetry", tracing::Level::DEBUG),
             stats: Arc::new(Mutex::new(Stats::default())),
         }
@@ -95,12 +99,55 @@ impl Context {
 
     pub(crate) fn queue(&self, outcome: &'static str, wait_ms: f64) {
         tracing::debug!(target: "wechat_ui_daemon::telemetry", event="queue", request_id=%self.request_id,
-            run_id=%self.run_id, case_id=%self.case_id, client_request_id=%self.client_request_id, outcome, wait_ms);
+            run_id=%self.run_id, case_id=%self.case_id, client_request_id=%self.client_request_id,
+            outcome, wait_ms, at_ms=self.offset(Instant::now()));
     }
 
-    pub(crate) fn stage(&self, stage: &'static str, outcome: &'static str, elapsed_ms: f64) {
+    fn offset(&self, time: Instant) -> f64 {
+        time.saturating_duration_since(self.started).as_secs_f64() * 1000.0
+    }
+
+    pub(crate) fn stage(&self, stage: &'static str, outcome: &'static str, started: Instant) {
+        let finished = Instant::now();
         tracing::debug!(target: "wechat_ui_daemon::telemetry", event="stage", request_id=%self.request_id,
-            run_id=%self.run_id, case_id=%self.case_id, client_request_id=%self.client_request_id, stage, outcome, elapsed_ms);
+            run_id=%self.run_id, case_id=%self.case_id, client_request_id=%self.client_request_id,
+            stage, outcome, start_ms=self.offset(started), end_ms=self.offset(finished),
+            elapsed_ms=finished.duration_since(started).as_secs_f64()*1000.0);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn capture_path(&self, mode: &'static str, reason: &'static str) {
+        tracing::debug!(target: "wechat_ui_daemon::telemetry", event="capture_path", request_id=%self.request_id,
+            run_id=%self.run_id, case_id=%self.case_id, client_request_id=%self.client_request_id,
+            mode, reason, at_ms=self.offset(Instant::now()));
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn editor_delete(
+        &self,
+        pressed_at: Instant,
+        received_at: Instant,
+        offset: i32,
+        length: i32,
+        expected_range: bool,
+    ) {
+        tracing::debug!(target: "wechat_ui_daemon::telemetry", event="editor_delete", request_id=%self.request_id,
+            run_id=%self.run_id, case_id=%self.case_id, client_request_id=%self.client_request_id,
+            press_ms=self.offset(pressed_at), at_ms=self.offset(received_at),
+            after_press_ms=received_at.duration_since(pressed_at).as_secs_f64()*1000.0,
+            offset, length, expected_range);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn send_click_press(&self, pressed_at: Instant) {
+        tracing::debug!(target: "wechat_ui_daemon::telemetry", event="send_click_press", request_id=%self.request_id,
+            run_id=%self.run_id, case_id=%self.case_id, client_request_id=%self.client_request_id,
+            at_ms=self.offset(pressed_at));
     }
 
     pub(crate) fn complete(
@@ -118,6 +165,7 @@ impl Context {
         tracing::debug!(target: "wechat_ui_daemon::telemetry", event="ui_complete", request_id=%self.request_id,
             run_id=%self.run_id, case_id=%self.case_id, client_request_id=%self.client_request_id,
             operation, outcome, queue_wait_ms, ui_operation_ms=elapsed_ms, reply_delivered,
+            at_ms=self.offset(Instant::now()), dbus_call_count=s.dbus_calls, dbus_error_count=s.dbus_errors,
             capture_count=s.captures, node_count_total=s.nodes, capture_issue_count=s.issues, truncated=s.truncated,
             region_refresh_count=s.region_refreshes, region_node_reads=s.region_nodes,
             node_dbus_call_count=s.node_dbus_calls, node_dbus_error_count=s.node_dbus_errors, node_dbus_ms=s.node_dbus_ms,
@@ -173,7 +221,7 @@ impl Drop for Stage {
             } else {
                 self.outcome
             },
-            millis(self.started),
+            self.started,
         );
     }
 }
@@ -198,15 +246,85 @@ pub(crate) fn measure_sync<T>(
     result
 }
 
-#[cfg(target_os = "linux")]
-pub(crate) async fn node_call<T, E>(future: impl Future<Output = Result<T, E>>) -> Result<T, E> {
+#[cfg(any(target_os = "linux", test))]
+pub(crate) async fn node_call<T, E>(
+    control: &'static str,
+    method: &'static str,
+    future: impl Future<Output = Result<T, E>>,
+) -> Result<T, E> {
+    measure_dbus(control, method, true, future).await
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) async fn bus_call<T, E>(
+    control: &'static str,
+    method: &'static str,
+    future: impl Future<Output = Result<T, E>>,
+) -> Result<T, E> {
+    measure_dbus(control, method, false, future).await
+}
+
+#[cfg(any(target_os = "linux", test))]
+struct DbusSpan<'a> {
+    context: &'a Context,
+    control: &'static str,
+    method: &'static str,
+    counted_node: bool,
+    started: Instant,
+    finished: Option<(Instant, bool)>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl Drop for DbusSpan<'_> {
+    fn drop(&mut self) {
+        let (finished, outcome) = match self.finished {
+            Some((time, ok)) => (time, if ok { "ok" } else { "error" }),
+            None => (Instant::now(), "interrupted"),
+        };
+        let c = self.context;
+        tracing::trace!(target: "wechat_ui_daemon::telemetry::dbus", event="dbus_call",
+            request_id=%c.request_id, run_id=%c.run_id, case_id=%c.case_id,
+            client_request_id=%c.client_request_id, control=self.control, method=self.method,
+            counted_node=self.counted_node, outcome, start_ms=c.offset(self.started), end_ms=c.offset(finished),
+            elapsed_ms=finished.duration_since(self.started).as_secs_f64()*1000.0);
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+async fn measure_dbus<T, E>(
+    control: &'static str,
+    method: &'static str,
+    counted_node: bool,
+    future: impl Future<Output = Result<T, E>>,
+) -> Result<T, E> {
     let context = Context::current();
+    let tracing_calls =
+        tracing::enabled!(target: "wechat_ui_daemon::telemetry::dbus", tracing::Level::TRACE);
+    if !context.enabled && !tracing_calls {
+        return future.await;
+    }
     let started = Instant::now();
+    let mut span = tracing_calls.then(|| DbusSpan {
+        context: &context,
+        control,
+        method,
+        counted_node,
+        started,
+        finished: None,
+    });
     let result = future.await;
+    let finished = Instant::now();
+    if let Some(span) = &mut span {
+        span.finished = Some((finished, result.is_ok()));
+    }
     context.update(|s| {
-        s.node_dbus_calls += 1;
-        s.node_dbus_errors += u64::from(result.is_err());
-        s.node_dbus_ms += millis(started);
+        s.dbus_calls += 1;
+        s.dbus_errors += u64::from(result.is_err());
+        if counted_node {
+            s.node_dbus_calls += 1;
+            s.node_dbus_errors += u64::from(result.is_err());
+            s.node_dbus_ms += finished.duration_since(started).as_secs_f64() * 1000.0;
+        }
     });
     result
 }
@@ -276,6 +394,7 @@ impl Drop for HttpGuard {
         tracing::debug!(target: "wechat_ui_daemon::telemetry", event="http_complete", request_id=%c.request_id,
             run_id=%c.run_id, case_id=%c.case_id, client_request_id=%c.client_request_id,
             route=%self.route, method=%self.method, http_status=self.status, http_handler_ms=millis(self.started),
+            at_ms=c.offset(Instant::now()),
             outcome=if self.status==0 { "interrupted" } else { "response_ready" });
     }
 }
@@ -337,7 +456,7 @@ mod tests {
         let subscriber = tracing_subscriber::fmt()
             .json()
             .without_time()
-            .with_max_level(tracing::Level::DEBUG)
+            .with_max_level(tracing::Level::TRACE)
             .with_writer(move || Sink(writer.clone()))
             .finish();
         // 本测试进程使用全局 subscriber，避免并行测试的首次 callsite 注册与短命
@@ -365,8 +484,51 @@ mod tests {
                             let _ = measure_sync::<()>("failed_stage", || {
                                 Err(ReadError::WindowChanged)
                             });
+                            node_call(
+                                "editor",
+                                "Text.GetText",
+                                std::future::ready(Ok::<_, ()>(())),
+                            )
+                            .await
+                            .unwrap();
+                            let _ = bus_call(
+                                "application_owner",
+                                "DBus.GetConnectionUnixProcessID",
+                                std::future::ready(Err::<(), _>(())),
+                            )
+                            .await;
+                            // 真实 await 不记录参数和响应，调用被取消时也有结束事件。
+                            let mut pending = Box::pin(node_call::<(), ()>(
+                                "sidebar",
+                                "Accessible.GetChildren",
+                                std::future::pending(),
+                            ));
+                            std::future::poll_fn(|cx| {
+                                assert!(pending.as_mut().poll(cx).is_pending());
+                                std::task::Poll::Ready(())
+                            })
+                            .await;
+                            drop(pending);
+                            #[cfg(target_os = "linux")]
+                            {
+                                let press = Instant::now();
+                                context.editor_delete(
+                                    press,
+                                    press + Duration::from_millis(35),
+                                    0,
+                                    9,
+                                    true,
+                                );
+                                context.capture_path("control_capture", "incomplete_snapshot");
+                            }
                         })
                         .await;
+                    {
+                        let totals = context.stats.lock().unwrap();
+                        assert_eq!(totals.dbus_calls, 2);
+                        assert_eq!(totals.dbus_errors, 1);
+                        assert_eq!(totals.node_dbus_calls, 1);
+                    }
                     let app = crate::http::router(crate::ui::UiService::start(
                         crate::ui::UiConfig::default(),
                     ));
@@ -407,6 +569,21 @@ mod tests {
                 .any(|e| e["fields"]["event"] == "http_complete"
                     && e["fields"]["http_status"] == 400)
         );
+        assert!(events.iter().any(|e| {
+            let call = &e["fields"];
+            call["event"] == "dbus_call"
+                && call["control"] == "sidebar"
+                && call["method"] == "Accessible.GetChildren"
+                && call["outcome"] == "interrupted"
+                && call["end_ms"].as_f64() >= call["start_ms"].as_f64()
+        }));
+        #[cfg(target_os = "linux")]
+        assert!(events.iter().any(|e| {
+            let event = &e["fields"];
+            event["event"] == "editor_delete"
+                && event["expected_range"] == true
+                && event["after_press_ms"] == 35.0
+        }));
     }
     #[test]
     fn correlation_ids_are_bounded_and_do_not_accept_arbitrary_text() {
