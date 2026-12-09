@@ -678,6 +678,7 @@ impl GeometryWatch {
             geometry: desktop.physical,
         }));
         let observed_window = last_window.clone();
+        state.window_watch_started(desktop.window, desktop.top);
         state.geometry_healthy.store(true, Ordering::Release);
         std::thread::spawn(move || {
             while !stopping.load(Ordering::Acquire) {
@@ -693,17 +694,18 @@ impl GeometryWatch {
                         if matches!(&event,Event::DestroyNotify(e) if e.window==desktop.window) {
                             break;
                         }
-                        if matches!(
-                            event,
-                            Event::ConfigureNotify(_)
-                                | Event::CreateNotify(_)
-                                | Event::MapNotify(_)
-                                | Event::UnmapNotify(_)
-                                | Event::DestroyNotify(_)
-                                | Event::ReparentNotify(_)
-                        ) {
+                        let change = match &event {
+                            Event::ConfigureNotify(e) => Some(("x11.configure", e.window)),
+                            Event::CreateNotify(e) => Some(("x11.create", e.window)),
+                            Event::MapNotify(e) => Some(("x11.map", e.window)),
+                            Event::UnmapNotify(e) => Some(("x11.unmap", e.window)),
+                            Event::DestroyNotify(e) => Some(("x11.destroy", e.window)),
+                            Event::ReparentNotify(e) => Some(("x11.reparent", e.window)),
+                            _ => None,
+                        };
+                        if let Some((cause, window)) = change {
                             tracing::debug!(?event, "X11 window structure changed");
-                            state.window_changed();
+                            state.window_changed_because(cause, Some(window));
                             if matches!(&event,
                                 Event::ConfigureNotify(e)
                                     if e.window == desktop.window || e.window == desktop.top

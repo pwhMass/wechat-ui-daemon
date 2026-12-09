@@ -175,6 +175,9 @@ async fn x_action(config: &Backend, target: Target, action: XAction) -> Result<V
                                 window.map(|(focused, _)| *focused),
                                 || {
                                     if window.is_some_and(|(_, checked)| !checked.is_current()) {
+                                        if let Some((_, checked)) = window {
+                                            checked.trace_rejected("x11_before_send_click", None);
+                                        }
                                         return Err(ReadError::WindowChanged);
                                     }
                                     if let Some(pressed_at) = pressed_at {

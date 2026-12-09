@@ -61,6 +61,7 @@ async fn send_linux(config: &Backend, request: ImageRequest) -> Result<ImageResu
                     if focus_revision.is_current() {
                         Ok(())
                     } else {
+                        focus_revision.trace_rejected("image_focus_before_click", None);
                         Err(ReadError::WindowChanged)
                     }
                 })?;

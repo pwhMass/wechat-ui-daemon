@@ -22,6 +22,9 @@ class TimelineTest(unittest.TestCase):
             event("editor_delete", press_ms=70.0, at_ms=109.0, after_press_ms=39.0,
                   offset=0, length=12, expected_range=True),
             event("send_click_press", at_ms=70.0),
+            event("window_guard_rejected", request_id="guard", at_ms=10.0,
+                  cause="x11.map", cause_version=2, current_version=2,
+                  events_healthy=True, geometry_healthy=True, bus_state="open"),
             event("http_complete", request_id="different", http_status=200, at_ms=120.0),
         ]
         clients = [{
@@ -39,6 +42,9 @@ class TimelineTest(unittest.TestCase):
                          ["send_click_press", "stage", "editor_delete"])
         self.assertEqual(events[-1]["after_press_ms"], 39.0)
         self.assertFalse(any("message_text" in e for e in events))
+        [guard] = build_timelines(server, request_ids=["guard"])
+        self.assertEqual(guard["events"][0]["cause"], "x11.map")
+        self.assertEqual(guard["events"][0]["bus_state"], "open")
 
 
 if __name__ == "__main__":

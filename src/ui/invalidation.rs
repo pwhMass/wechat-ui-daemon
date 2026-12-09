@@ -2,10 +2,10 @@
 #[cfg(target_os = "linux")]
 use crate::telemetry::Context;
 #[cfg(target_os = "linux")]
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 use std::{
-    sync::Arc,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::{Arc, Mutex},
     time::Instant,
 };
 use tokio::sync::watch;
@@ -17,6 +17,29 @@ pub(super) struct WindowRevision {
 }
 
 impl WindowRevision {
+    pub(super) fn report(&self, bus_closed: Option<bool>) -> crate::telemetry::WindowGuardReport {
+        let last = *self
+            .watch
+            .last_window_change
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::telemetry::WindowGuardReport {
+            captured_version: self.version,
+            current_version: self.watch.window_version(),
+            events_healthy: self.watch.events_healthy.load(Ordering::Acquire),
+            geometry_healthy: self.watch.geometry_healthy.load(Ordering::Acquire),
+            bus_closed,
+            cause: last.map_or("none", |c| c.cause),
+            cause_version: last.map_or(0, |c| c.version),
+            changed_window: last.and_then(|c| c.window),
+            client_window: self.watch.client_window.load(Ordering::Acquire) as u32,
+            top_window: self.watch.top_window.load(Ordering::Acquire) as u32,
+        }
+    }
+    #[cfg(target_os = "linux")]
+    pub(super) fn trace_rejected(&self, stage: &'static str, bus_closed: Option<bool>) {
+        Context::current().window_guard_rejected(stage, &self.report(bus_closed));
+    }
     // 首次介绍出现时可能有两个 frame，尚不能建立单主窗口的几何监听。
     #[cfg(any(target_os = "linux", test))]
     pub(super) fn topology_is_current(&self) -> bool {
@@ -98,6 +121,9 @@ pub(super) struct Invalidation {
     pub(super) startup: Option<Arc<super::startup::Startup>>,
     version: AtomicU64,
     window_version: AtomicU64,
+    last_window_change: Mutex<Option<WindowChange>>,
+    client_window: AtomicU64,
+    top_window: AtomicU64,
     send_updates: watch::Sender<Option<EditorTextChange>>,
     image_updates: watch::Sender<Option<EditorTextChange>>,
     #[cfg(target_os = "linux")]
@@ -105,7 +131,20 @@ pub(super) struct Invalidation {
     pub(super) events_healthy: AtomicBool,
     pub(super) geometry_healthy: AtomicBool,
 }
+
+#[derive(Clone, Copy)]
+struct WindowChange {
+    version: u64,
+    cause: &'static str,
+    window: Option<u32>,
+}
+
 impl Invalidation {
+    pub(super) fn window_watch_started(&self, client: u32, top: u32) {
+        self.client_window
+            .store(u64::from(client), Ordering::Release);
+        self.top_window.store(u64::from(top), Ordering::Release);
+    }
     #[cfg(target_os = "linux")]
     pub(super) fn with_startup(startup: Option<Arc<super::startup::Startup>>) -> Self {
         Self {
@@ -135,8 +174,20 @@ impl Invalidation {
     pub(super) fn version(&self) -> u64 {
         self.version.load(Ordering::Acquire)
     }
+    #[cfg(test)]
     pub(super) fn window_changed(&self) {
-        self.window_version.fetch_add(1, Ordering::AcqRel);
+        self.window_changed_because("unspecified", None);
+    }
+    pub(super) fn window_changed_because(&self, cause: &'static str, window: Option<u32>) {
+        let version = self.window_version.fetch_add(1, Ordering::AcqRel) + 1;
+        *self
+            .last_window_change
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(WindowChange {
+            version,
+            cause,
+            window,
+        });
         self.changed();
     }
     pub(super) fn window_version(&self) -> u64 {
@@ -224,7 +275,7 @@ impl Invalidation {
     }
     pub(super) fn geometry_lost(&self) {
         self.geometry_healthy.store(false, Ordering::Release);
-        self.window_changed();
+        self.window_changed_because("geometry_listener_lost", None);
     }
 }
 
@@ -232,6 +283,32 @@ impl Invalidation {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn rejection_report_distinguishes_revision_bus_and_listener_failures() {
+        let state = Arc::new(Invalidation::default());
+        state.window_watch_started(11, 12);
+        state.events_healthy.store(true, Ordering::Release);
+        state.geometry_healthy.store(true, Ordering::Release);
+        let revision = state.window_revision();
+        state.window_changed_because("x11.map", Some(13));
+        let report = revision.report(Some(false));
+        assert_eq!((report.captured_version, report.current_version), (0, 1));
+        assert_eq!((report.cause, report.cause_version), ("x11.map", 1));
+        assert_eq!(report.changed_window, Some(13));
+        assert_eq!((report.client_window, report.top_window), (11, 12));
+        assert!(report.events_healthy && report.geometry_healthy);
+        assert_eq!(report.bus_closed, Some(false));
+        state.event_lost();
+        let report = revision.report(Some(true));
+        assert!(!report.events_healthy && report.geometry_healthy);
+        assert_eq!(report.bus_closed, Some(true));
+        state.geometry_lost();
+        let report = revision.report(None);
+        assert!(!report.geometry_healthy);
+        assert_eq!(report.cause, "geometry_listener_lost");
+        assert_eq!(report.cause_version, report.current_version);
+    }
 
     #[test]
     fn full_delete_event_requires_the_expected_editor_range_and_click() {

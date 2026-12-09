@@ -81,7 +81,7 @@ impl EventWatch {
                             if header.interface().is_some_and(|i|i.as_str().starts_with("org.a11y.atspi.Event.") || i.as_str()=="org.a11y.atspi.Cache") {
                                 if changes_window(&message, &root) {
                                     tracing::debug!(interface=?header.interface(), member=?header.member(), path=?header.path(), "AT-SPI window structure changed");
-                                    state.window_changed();
+                                    state.window_changed_because("atspi.window_structure", None);
                                 } else {
                                     state.changed();
                                 }

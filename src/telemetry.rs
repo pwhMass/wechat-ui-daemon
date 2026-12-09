@@ -21,6 +21,21 @@ use axum::{
 tokio::task_local! { static CONTEXT: Context; }
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct WindowGuardReport {
+    pub captured_version: u64,
+    pub current_version: u64,
+    pub events_healthy: bool,
+    pub geometry_healthy: bool,
+    pub bus_closed: Option<bool>,
+    pub cause: &'static str,
+    pub cause_version: u64,
+    pub changed_window: Option<u32>,
+    pub client_window: u32,
+    pub top_window: u32,
+}
+
 #[derive(Default)]
 struct Stats {
     region_refreshes: u64,
@@ -53,6 +68,33 @@ pub(crate) struct Context {
 }
 
 impl Context {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn window_guard_rejected(&self, stage: &'static str, report: &WindowGuardReport) {
+        tracing::debug!(target: "wechat_ui_daemon::telemetry", event="window_guard_rejected",
+            request_id=%self.request_id, run_id=%self.run_id, case_id=%self.case_id,
+            client_request_id=%self.client_request_id, stage,
+            captured_version=report.captured_version, current_version=report.current_version,
+            events_healthy=report.events_healthy, geometry_healthy=report.geometry_healthy,
+            bus_state=match report.bus_closed { Some(true)=>"closed",Some(false)=>"open",None=>"unknown" },
+            cause=report.cause, cause_version=report.cause_version,
+            changed_window=?report.changed_window, client_window=report.client_window,
+            top_window=report.top_window, at_ms=self.offset(Instant::now()));
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn x11_guard_rejected(
+        &self,
+        stage: &'static str,
+        active: Option<u32>,
+        expected: u32,
+        mask: u16,
+        stopped: bool,
+    ) {
+        tracing::debug!(target: "wechat_ui_daemon::telemetry", event="x11_guard_rejected",
+            request_id=%self.request_id, run_id=%self.run_id, case_id=%self.case_id,
+            client_request_id=%self.client_request_id, stage, active_window=?active,
+            expected_window=expected, pointer_mask=mask, stopped, at_ms=self.offset(Instant::now()));
+    }
     fn new(run_id: String, case_id: String, client_request_id: String) -> Self {
         static PREFIX: OnceLock<String> = OnceLock::new();
         let prefix = PREFIX.get_or_init(|| {

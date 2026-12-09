@@ -289,20 +289,23 @@ fn own_and_paste(
 
 fn paste_shortcut(desktop: &Desktop, stop: &AtomicBool) -> Result<Instant, ReadError> {
     let connection = &desktop.connection;
-    if stop.load(Ordering::Acquire)
-        || desktop
-            .property32(desktop.root, "_NET_ACTIVE_WINDOW")?
-            .first()
-            != Some(&desktop.window)
-        || u16::from(
-            connection
-                .query_pointer(desktop.root)
-                .map_err(changed)?
-                .reply()
-                .map_err(changed)?
-                .mask,
-        ) != 0
-    {
+    let active = desktop.property32(desktop.root, "_NET_ACTIVE_WINDOW")?;
+    let mask = u16::from(
+        connection
+            .query_pointer(desktop.root)
+            .map_err(changed)?
+            .reply()
+            .map_err(changed)?
+            .mask,
+    );
+    if stop.load(Ordering::Acquire) || active.first() != Some(&desktop.window) || mask != 0 {
+        telemetry::Context::current().x11_guard_rejected(
+            "image_paste",
+            active.first().copied(),
+            desktop.window,
+            mask,
+            stop.load(Ordering::Acquire),
+        );
         return Err(ReadError::WindowChanged);
     }
     let setup = connection.setup();

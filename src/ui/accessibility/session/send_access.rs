@@ -65,6 +65,7 @@ impl SendAccess {
             return Err(ReadError::DraftNotEmpty);
         }
         if !self.index_usable() || !revision.is_current() {
+            revision.trace_rejected("image_prepare", Some(self.seed.bus.is_closed()));
             return Err(ReadError::IncompleteSnapshot);
         }
         let frame = &snapshot.nodes[self.regions.frame];
@@ -96,6 +97,7 @@ impl SendAccess {
         revision: &WindowRevision,
     ) -> Result<Target, ReadError> {
         if !self.index_usable() || !revision.is_current() {
+            revision.trace_rejected("image_controls_before", Some(self.seed.bus.is_closed()));
             return Err(ReadError::ConversationChanged);
         }
         let reference = &self.seed.objects[self.regions.editor];
@@ -129,14 +131,16 @@ impl SendAccess {
             object::read_screen_bounds(&self.seed.bus, &self.seed.objects[*button], "send_button")
                 .await
                 .map_err(|_| ReadError::SendControlUnavailable)?;
+        if !self.index_usable() || !revision.is_current() {
+            revision.trace_rejected("image_controls_after", Some(self.seed.bus.is_closed()));
+            return Err(ReadError::SendControlUnavailable);
+        }
         if !state.enabled
             || !state.visible
             || !state.showing
             || state.defunct
             || !editor.control.frame.contains(bounds)
             || !bounds.has_area()
-            || !self.index_usable()
-            || !revision.is_current()
         {
             return Err(ReadError::SendControlUnavailable);
         }
