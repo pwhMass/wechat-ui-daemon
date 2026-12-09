@@ -31,6 +31,9 @@ type XConnection = RustConnection<DeadlineStream>;
 mod clipboard;
 pub(super) use clipboard::ImageClipboard;
 
+#[cfg(test)]
+mod watch_tests;
+
 // 截止时间属于整条连接，握手、读写和多轮 poll 共用预算，不能每次等待读写时重置。
 struct DeadlineStream {
     inner: DefaultStream,
@@ -696,7 +699,9 @@ impl GeometryWatch {
                         }
                         let change = match &event {
                             Event::ConfigureNotify(e) => Some(("x11.configure", e.window)),
-                            Event::CreateNotify(e) => Some(("x11.create", e.window)),
+                            // X11 新窗口初始均未映射。Qt 首次粘贴会创建一个隐藏的辅助
+                            // 窗口；创建本身不会改变布局或遮挡点击。真正显示时还会收到
+                            // MapNotify，届时再使发送校验失效。
                             Event::MapNotify(e) => Some(("x11.map", e.window)),
                             Event::UnmapNotify(e) => Some(("x11.unmap", e.window)),
                             Event::DestroyNotify(e) => Some(("x11.destroy", e.window)),
