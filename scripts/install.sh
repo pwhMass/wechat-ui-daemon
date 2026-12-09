@@ -26,9 +26,10 @@ done
 [[ $(uname -s) == Linux && $EUID == 0 ]] || fail 'Installation requires Linux root.'
 [[ $run_user =~ ^[a-zA-Z_][a-zA-Z0-9_.-]*$ ]] || fail 'Invalid runtime username.'
 [[ -f $binary && -x $binary ]] || fail "Missing executable: $binary"
+"$binary" --version >/dev/null || fail 'The daemon binary cannot run on this host; check the Linux architecture and shared libraries.'
 [[ $wechat_path == /* && -f $wechat_path && -x $wechat_path && $wechat_path != *$'\n'* ]] || fail 'WeChat must be an existing executable at an absolute path.'
 for dependency in systemctl systemd-tmpfiles flock getent install sed locale localedef Xvfb xauth dbus-daemon openbox; do
-  command -v "$dependency" >/dev/null || fail "Missing dependency: $dependency. Ubuntu runtime packages: xvfb xauth dbus-x11 at-spi2-core openbox libpulse0 fonts-noto-cjk."
+  command -v "$dependency" >/dev/null || fail "Missing dependency: $dependency. On Ubuntu 22.04 amd64, run scripts/install-ubuntu-deps.sh first."
 done
 if systemctl is-active --quiet wechat-ui-daemon.service; then
   fail 'Stop wechat-ui-daemon.service before installing an update; an attached external WeChat is not stopped by the daemon.'

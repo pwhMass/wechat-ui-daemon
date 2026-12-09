@@ -39,14 +39,17 @@ HTTP 调用方
 
 ## Linux 安装与运行
 
-需要已安装官方微信 Linux 客户端。Ubuntu 的无桌面运行依赖：
+已在 Ubuntu 22.04 amd64 无桌面环境验证。运行主机需要官方微信客户端、daemon 的 Linux 二进制和系统依赖，无需安装 Rust。当前仓库尚未提供预编译发行包，从源码构建时先执行 `cargo build --release`，再把下面的二进制路径改为 `target/release/wechat-ui-daemon`。
+
+先从[微信 Linux 官网](https://linux.weixin.qq.com/)取得官方 amd64 Debian 安装包。以下以 daemon 二进制 `./wechat-ui-daemon` 和微信包 `./WeChatLinux_x86_64.deb` 为例，在项目或发行包目录运行：
 
 ```bash
-sudo apt install xvfb xauth dbus-x11 at-spi2-core openbox libpulse0 fonts-noto-cjk locales
-cargo build --release
-sudo scripts/install.sh --binary target/release/wechat-ui-daemon
+sudo scripts/install-ubuntu-deps.sh --wechat-deb ./WeChatLinux_x86_64.deb
+sudo scripts/install.sh --binary ./wechat-ui-daemon
 sudo systemctl start wechat-ui-daemon
 ```
+
+依赖脚本目前仅支持 Ubuntu 22.04 amd64，最多等待 apt/dpkg 安装锁 180 秒，安装客户端和其桌面、音频、字体及 Web 运行时依赖，并检查主程序和 `WeChatAppEx` 的缺失动态库。已安装官方微信时可以省略 `--wechat-deb`。脚本不安装 Rust、不启动服务；更新微信前要求先停止本项目服务。其他 Linux 发行版需手动准备对应依赖。
 
 安装脚本默认创建固定用户 `wechat-ui`，其 HOME 为 `/var/lib/wechat-ui-daemon`，用于保存微信配置及登录数据。也可以在首次安装时通过 `--user <现有用户>` 使用该用户已有的数据；客户端路径可通过 `--wechat /absolute/path` 指定。配置已存在时保留原内容，并要求安装使用相同的运行用户；旧配置缺少 locale 时补入中文默认值。
 
