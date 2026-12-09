@@ -6,13 +6,14 @@ use tokio::sync::{mpsc, oneshot};
 use super::{
     Backend, UiConfig,
     commands::{
-        capture, prepare_draft, read_capture, read_qr, read_target, send_image, send_message,
-        start_login,
+        capture, prepare_draft, read_capture, read_qr, read_target, send_file, send_image,
+        send_message, start_login,
     },
 };
 use crate::{
     draft::{DraftRequest, DraftResult},
     error::ReadError,
+    file_send::{FileRequest, FileResult},
     image_send::{ImageRequest, ImageResult},
     login::{self, LoginMethod, LoginResult, LoginStatus, QrImage},
     model::{CurrentMessages, UiSnapshot},
@@ -34,6 +35,7 @@ enum Request {
     Draft(DraftRequest, Reply<DraftResult>),
     Send(SendRequest, Reply<SendResult>),
     Image(ImageRequest, Reply<ImageResult>),
+    File(FileRequest, Reply<FileResult>),
     #[cfg(test)]
     Gate(oneshot::Sender<()>, oneshot::Receiver<()>, Reply<()>),
 }
@@ -52,6 +54,7 @@ impl Request {
             Self::Draft(..) => "draft",
             Self::Send(..) => "send",
             Self::Image(..) => "send_image",
+            Self::File(..) => "send_file",
         }
     }
     fn canceled(&self) -> bool {
@@ -67,6 +70,7 @@ impl Request {
             Self::Draft(_, reply) => reply.is_closed(),
             Self::Send(_, reply) => reply.is_closed(),
             Self::Image(_, reply) => reply.is_closed(),
+            Self::File(_, reply) => reply.is_closed(),
         }
     }
 }
@@ -259,6 +263,10 @@ impl UiService {
                                 let result = Box::pin(send_image(&config, request)).await;
                                 finish(reply, result, completion)
                             }
+                            Request::File(request, reply) => {
+                                let result = Box::pin(send_file(&config, request)).await;
+                                finish(reply, result, completion)
+                            }
                         }
                     })
                     .await;
@@ -321,6 +329,9 @@ impl UiService {
     }
     pub async fn send_image(&self, request: ImageRequest) -> Result<ImageResult, ReadError> {
         self.dispatch(|reply| Request::Image(request, reply)).await
+    }
+    pub async fn send_file(&self, request: FileRequest) -> Result<FileResult, ReadError> {
+        self.dispatch(|reply| Request::File(request, reply)).await
     }
 }
 

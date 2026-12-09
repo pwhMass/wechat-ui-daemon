@@ -87,7 +87,7 @@ impl Drop for DeleteTraceGuard {
 }
 
 impl EditorTextChange {
-    pub(super) fn inserts_image(&self, sender: &str, path: &str, pasted_at: Instant) -> bool {
+    pub(super) fn inserts_media(&self, sender: &str, path: &str, pasted_at: Instant) -> bool {
         self.matches_editor_after_press(sender, path, pasted_at)
             && self.offset == 0
             && self.length == 1
@@ -125,7 +125,7 @@ pub(super) struct Invalidation {
     client_window: AtomicU64,
     top_window: AtomicU64,
     send_updates: watch::Sender<Option<EditorTextChange>>,
-    image_updates: watch::Sender<Option<EditorTextChange>>,
+    media_updates: watch::Sender<Option<EditorTextChange>>,
     #[cfg(target_os = "linux")]
     delete_probe: Mutex<Option<DeleteProbe>>,
     pub(super) events_healthy: AtomicBool,
@@ -153,20 +153,20 @@ impl Invalidation {
         }
     }
     #[cfg(target_os = "linux")]
-    pub(super) fn subscribe_image_updates(
+    pub(super) fn subscribe_media_updates(
         &self,
     ) -> Option<watch::Receiver<Option<EditorTextChange>>> {
         self.events_healthy
             .load(Ordering::Acquire)
-            .then(|| self.image_updates.subscribe())
+            .then(|| self.media_updates.subscribe())
     }
     #[cfg(target_os = "linux")]
-    pub(super) fn has_image_waiters(&self) -> bool {
-        self.image_updates.receiver_count() != 0
+    pub(super) fn has_media_waiters(&self) -> bool {
+        self.media_updates.receiver_count() != 0
     }
     #[cfg(target_os = "linux")]
-    pub(super) fn notify_image_insert(&self, change: EditorTextChange) {
-        self.image_updates.send_replace(Some(change));
+    pub(super) fn notify_media_insert(&self, change: EditorTextChange) {
+        self.media_updates.send_replace(Some(change));
     }
     pub(super) fn changed(&self) {
         self.version.fetch_add(1, Ordering::AcqRel);
@@ -271,7 +271,7 @@ impl Invalidation {
         self.events_healthy.store(false, Ordering::Release);
         self.changed();
         self.send_updates.send_replace(None);
-        self.image_updates.send_replace(None);
+        self.media_updates.send_replace(None);
     }
     pub(super) fn geometry_lost(&self) {
         self.geometry_healthy.store(false, Ordering::Release);
@@ -332,9 +332,9 @@ mod tests {
             length: 1,
             received_at: pressed_at,
         };
-        assert!(insertion.inserts_image(":1.5", "/editor", pressed_at));
-        assert!(!insertion.inserts_image(":1.5", "/search", pressed_at));
-        assert!(!insertion.inserts_image(":1.5", "/editor", pressed_at + Duration::from_millis(1)));
+        assert!(insertion.inserts_media(":1.5", "/editor", pressed_at));
+        assert!(!insertion.inserts_media(":1.5", "/search", pressed_at));
+        assert!(!insertion.inserts_media(":1.5", "/editor", pressed_at + Duration::from_millis(1)));
         deletion.offset = 1;
         assert!(!deletion.clears(":1.5", "/editor", pressed_at, units));
         deletion.offset = 0;

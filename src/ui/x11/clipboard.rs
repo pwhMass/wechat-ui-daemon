@@ -11,15 +11,15 @@ use x11rb::{
 const CHUNK_BYTES: usize = 64 * 1024;
 const PASTE_TIMEOUT: Duration = Duration::from_secs(35);
 
-/// 持有剪贴板直到本次图片被消费。退出时等待线程结束，避免下一条队列命令与旧线程交错。
-pub(in crate::ui) struct ImageClipboard {
+/// 持有剪贴板直到本次附件被消费。退出时等待线程结束，避免下一条队列命令与旧线程交错。
+pub(in crate::ui) struct ClipboardPaste {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     transfer: oneshot::Receiver<Result<(), ReadError>>,
     pub(in crate::ui) pasted_at: Instant,
 }
 
-impl ImageClipboard {
+impl ClipboardPaste {
     pub(in crate::ui) async fn paste(
         config: UiConfig,
         target: Target,
@@ -32,7 +32,7 @@ impl ImageClipboard {
         let (done_tx, transfer) = oneshot::channel();
         let context = telemetry::Context::current();
         let thread = std::thread::Builder::new()
-            .name("wechat-image-clipboard".into())
+            .name("wechat-media-clipboard".into())
             .spawn(move || {
                 context.sync_scope(|| {
                     let mut done = Some(done_tx);
@@ -49,19 +49,21 @@ impl ImageClipboard {
             transfer,
             pasted_at: Instant::now(),
         };
-        lease.pasted_at = ready.await.map_err(|_| ReadError::ImagePrepareUnknown)??;
+        lease.pasted_at = ready
+            .await
+            .map_err(|_| ReadError::AttachmentPrepareUnknown)??;
         Ok(lease)
     }
 
     pub(in crate::ui) async fn consumed(&mut self) -> Result<(), ReadError> {
         tokio::time::timeout(PASTE_TIMEOUT, &mut self.transfer)
             .await
-            .map_err(|_| ReadError::ImagePrepareUnknown)?
-            .map_err(|_| ReadError::ImagePrepareUnknown)?
+            .map_err(|_| ReadError::AttachmentPrepareUnknown)?
+            .map_err(|_| ReadError::AttachmentPrepareUnknown)?
     }
 }
 
-impl Drop for ImageClipboard {
+impl Drop for ClipboardPaste {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         if let Some(thread) = self.thread.take() {
@@ -164,7 +166,7 @@ fn own_and_paste(
     while !stop.load(Ordering::Acquire) && started.elapsed() < PASTE_TIMEOUT {
         let Some(event) = connection
             .poll_for_event()
-            .map_err(|_| ReadError::ImagePrepareUnknown)?
+            .map_err(|_| ReadError::AttachmentPrepareUnknown)?
         else {
             std::thread::sleep(Duration::from_millis(2));
             continue;
@@ -278,13 +280,13 @@ fn own_and_paste(
                 }
             }
             x11rb::protocol::Event::SelectionClear(_) => {
-                return Err(ReadError::ImagePrepareUnknown);
+                return Err(ReadError::AttachmentPrepareUnknown);
             }
             _ => {}
         }
         connection.flush().map_err(unavailable)?;
     }
-    Err(ReadError::ImagePrepareUnknown)
+    Err(ReadError::AttachmentPrepareUnknown)
 }
 
 fn paste_shortcut(desktop: &Desktop, stop: &AtomicBool) -> Result<Instant, ReadError> {
@@ -300,7 +302,7 @@ fn paste_shortcut(desktop: &Desktop, stop: &AtomicBool) -> Result<Instant, ReadE
     );
     if stop.load(Ordering::Acquire) || active.first() != Some(&desktop.window) || mask != 0 {
         telemetry::Context::current().x11_guard_rejected(
-            "image_paste",
+            "media_paste",
             active.first().copied(),
             desktop.window,
             mask,
@@ -347,7 +349,7 @@ fn paste_shortcut(desktop: &Desktop, stop: &AtomicBool) -> Result<Instant, ReadE
             .is_err();
     }
     if failed {
-        Err(ReadError::ImagePrepareUnknown)
+        Err(ReadError::AttachmentPrepareUnknown)
     } else {
         Ok(at)
     }

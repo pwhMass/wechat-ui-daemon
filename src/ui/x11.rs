@@ -29,7 +29,7 @@ pub(super) use intro::close_intro;
 type XConnection = RustConnection<DeadlineStream>;
 
 mod clipboard;
-pub(super) use clipboard::ImageClipboard;
+pub(super) use clipboard::ClipboardPaste;
 
 #[cfg(test)]
 mod watch_tests;

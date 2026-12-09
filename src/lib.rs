@@ -2,6 +2,7 @@
 
 pub mod draft;
 pub mod error;
+pub mod file_send;
 pub mod http;
 pub mod image_send;
 #[cfg(target_os = "linux")]

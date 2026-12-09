@@ -36,7 +36,7 @@ pub(in crate::ui) struct SendAccess {
     invalidation: Arc<Invalidation>,
 }
 impl SendAccess {
-    pub(in crate::ui) async fn prepare_image(
+    pub(in crate::ui) async fn prepare_media(
         &self,
         target: &ConversationTarget,
     ) -> Result<Option<(Editor, WindowRevision)>, ReadError> {
@@ -65,7 +65,7 @@ impl SendAccess {
             return Err(ReadError::DraftNotEmpty);
         }
         if !self.index_usable() || !revision.is_current() {
-            revision.trace_rejected("image_prepare", Some(self.seed.bus.is_closed()));
+            revision.trace_rejected("media_prepare", Some(self.seed.bus.is_closed()));
             return Err(ReadError::IncompleteSnapshot);
         }
         let frame = &snapshot.nodes[self.regions.frame];
@@ -87,33 +87,33 @@ impl SendAccess {
         )))
     }
 
-    pub(in crate::ui) fn image_updates(&self) -> Option<watch::Receiver<Option<EditorTextChange>>> {
-        self.invalidation.subscribe_image_updates()
+    pub(in crate::ui) fn media_updates(&self) -> Option<watch::Receiver<Option<EditorTextChange>>> {
+        self.invalidation.subscribe_media_updates()
     }
 
-    pub(in crate::ui) async fn image_button(
+    pub(in crate::ui) async fn media_button(
         &self,
         editor: &Editor,
         revision: &WindowRevision,
     ) -> Result<Target, ReadError> {
         if !self.index_usable() || !revision.is_current() {
-            revision.trace_rejected("image_controls_before", Some(self.seed.bus.is_closed()));
+            revision.trace_rejected("media_controls_before", Some(self.seed.bus.is_closed()));
             return Err(ReadError::ConversationChanged);
         }
         let reference = &self.seed.objects[self.regions.editor];
         let text = object::text_proxy(&self.seed.bus, reference)
             .await
-            .map_err(|_| ReadError::ImagePrepareUnknown)?;
-        // 只读一次全文就能排除额外文字或多张图片，不先查询 CharacterCount。
+            .map_err(|_| ReadError::AttachmentPrepareUnknown)?;
+        // 只读一次全文就能排除额外文字或多个附件，不先查询 CharacterCount。
         let body = telemetry::node_call("editor", "Text.GetText", text.get_text(0, -1))
             .await
-            .map_err(|_| ReadError::ImagePrepareUnknown)?;
+            .map_err(|_| ReadError::AttachmentPrepareUnknown)?;
         if body != "\u{fffc}" {
-            return Err(ReadError::ImagePrepareUnknown);
+            return Err(ReadError::AttachmentPrepareUnknown);
         }
         if object::read_name(&self.seed.bus, reference, "editor")
             .await
-            .map_err(|_| ReadError::ImagePrepareUnknown)?
+            .map_err(|_| ReadError::AttachmentPrepareUnknown)?
             != editor.control.name
         {
             return Err(ReadError::ConversationChanged);
@@ -132,7 +132,7 @@ impl SendAccess {
                 .await
                 .map_err(|_| ReadError::SendControlUnavailable)?;
         if !self.index_usable() || !revision.is_current() {
-            revision.trace_rejected("image_controls_after", Some(self.seed.bus.is_closed()));
+            revision.trace_rejected("media_controls_after", Some(self.seed.bus.is_closed()));
             return Err(ReadError::SendControlUnavailable);
         }
         if !state.enabled
@@ -316,7 +316,7 @@ pub(in crate::ui) struct SendEditor {
 }
 
 impl SendEditor {
-    pub(in crate::ui) async fn wait_for_image(
+    pub(in crate::ui) async fn wait_for_media(
         &self,
         updates: &mut watch::Receiver<Option<EditorTextChange>>,
         pasted_at: Instant,
@@ -329,7 +329,7 @@ impl SendEditor {
                 {
                     let update = updates.borrow_and_update();
                     if update.as_ref().is_some_and(|change| {
-                        change.inserts_image(sender, self.object.path_as_str(), pasted_at)
+                        change.inserts_media(sender, self.object.path_as_str(), pasted_at)
                     }) {
                         return true;
                     }

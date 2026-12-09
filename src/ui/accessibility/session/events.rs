@@ -88,10 +88,10 @@ impl EventWatch {
                                 if starts_window(&message, &root) && let Some(signal) = &state.startup {
                                     signal.request();
                                 }
-                                if state.has_image_waiters()
+                                if state.has_media_waiters()
                                     && let Some(insertion) = editor_text_change(&message, "insert")
                                 {
-                                    state.notify_image_insert(insertion);
+                                    state.notify_media_insert(insertion);
                                 }
                                 if state.has_send_waiters()
                                     && let Some(deletion) = editor_deletion(&message)

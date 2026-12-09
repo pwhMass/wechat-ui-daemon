@@ -2,16 +2,16 @@
 
 mod conversation;
 mod draft;
-mod image;
 #[cfg(target_os = "linux")]
 pub(super) mod intro;
 mod login;
+mod media;
 mod send;
 
 pub(super) use conversation::read_target;
 pub(super) use draft::prepare_draft;
-pub(super) use image::send_image;
 pub(super) use login::{read_qr, start_login};
+pub(super) use media::{send_file, send_image};
 pub(super) use send::send_message;
 
 use super::{Backend, Target};

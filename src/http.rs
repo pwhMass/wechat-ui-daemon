@@ -2,7 +2,7 @@
 
 use axum::{
     Json, Router,
-    body::Bytes,
+    body::{Body, Bytes},
     extract::{
         DefaultBodyLimit, Query, State,
         rejection::{BytesRejection, JsonRejection, QueryRejection},
@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     draft::DraftRequest,
     error::ReadError,
+    file_send::{FileRequest, FileUpload},
     image_send::{ImageRequest, MAX_IMAGE_BYTES},
     login::{LoginRequest, LoginResult, LoginStatus},
     model::{CurrentMessages, UiSnapshot},
@@ -36,6 +37,7 @@ pub(crate) fn routes(ui: UiService) -> Router {
         .route("/v1/messages/read", post(read_messages))
         .route("/v1/messages/draft", post(prepare_draft))
         .route("/v1/messages/send", post(send_message))
+        .route("/v1/messages/send-file", post(send_file))
         .route(
             "/v1/messages/send-image",
             post(send_image).layer(DefaultBodyLimit::max(MAX_IMAGE_BYTES)),
@@ -186,10 +188,27 @@ async fn send_image(
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(result)))
 }
 
+async fn send_file(
+    State(ui): State<UiService>,
+    upload: Result<Query<FileUpload>, QueryRejection>,
+    body: Body,
+) -> Result<impl IntoResponse, ReadError> {
+    let Query(upload) = upload.map_err(|_| ReadError::InvalidFile)?;
+    let (target, filename) = upload.into_parts();
+    let request = crate::telemetry::measure(
+        "file_upload",
+        FileRequest::from_upload(target, filename, body),
+    )
+    .await?;
+    let result = ui.send_file(request).await?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(result)))
+}
+
 impl IntoResponse for ReadError {
     fn into_response(self) -> Response {
         let status = match self {
-            Self::ImageTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::ImageTooLarge | Self::FileTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::FileStorageUnavailable => StatusCode::INSUFFICIENT_STORAGE,
             Self::UnsupportedImage => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             Self::UnsupportedPlatform => StatusCode::NOT_IMPLEMENTED,
             Self::ProcessNotFound | Self::TargetNotFound => StatusCode::NOT_FOUND,
@@ -211,6 +230,8 @@ impl IntoResponse for ReadError {
             | Self::DraftEditorUnavailable
             | Self::DraftOutcomeUnknown
             | Self::ImagePrepareUnknown
+            | Self::AttachmentPrepareUnknown
+            | Self::FilePrepareUnknown
             | Self::SendControlUnavailable
             | Self::SendOutcomeUnknown => StatusCode::CONFLICT,
             Self::CaptureTimedOut => StatusCode::GATEWAY_TIMEOUT,
@@ -219,7 +240,7 @@ impl IntoResponse for ReadError {
             | Self::InvalidReadRequest
             | Self::InvalidDraftRequest
             | Self::InvalidSendRequest => StatusCode::BAD_REQUEST,
-            Self::InvalidImage => StatusCode::BAD_REQUEST,
+            Self::InvalidImage | Self::InvalidFile => StatusCode::BAD_REQUEST,
             Self::Busy => StatusCode::TOO_MANY_REQUESTS,
             Self::SessionUnavailable
             | Self::AccessibilityUnavailable

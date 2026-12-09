@@ -26,6 +26,13 @@ pub(super) async fn run() -> Result<(), Box<dyn std::error::Error>> {
     identity::check_runtime_dir(&user)?;
     // 先持有全机共享锁，再绑定端口和准备微信；换端口也不能绕过本服务的单实例约定。
     let listener = TcpListener::bind(super::listen_address(&config)?).await?;
+    // 即使重启后暂时没有文件上传，也要回收上一次留下的过期源文件。
+    // 初始化失败只影响文件接口，不阻止文字、图片和登录管理。
+    tokio::spawn(async {
+        if let Err(error) = crate::file_send::start_cleanup().await {
+            tracing::warn!(code = error.code(), "file staging cleanup unavailable");
+        }
+    });
     let mut stop = std::pin::pin!(shutdown_signal());
     let mut session = session::Session::default();
     let started = {

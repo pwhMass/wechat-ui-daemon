@@ -1,6 +1,6 @@
 # WeChat UI Daemon
 
-使用 Rust 封装官方微信 Linux 客户端的 UI 自动化，通过 HTTP 提供打开会话、读取消息和发送文字、图片等操作。
+使用 Rust 封装官方微信 Linux 客户端的 UI 自动化，通过 HTTP 提供打开会话、读取消息和发送文字、图片、文件等操作。
 
 项目名暂定。原创代码采用 [MIT License](LICENSE)。
 
@@ -20,7 +20,7 @@ HTTP 调用方
 
 第一版采用全机单服务、单微信实例的部署约定：固定一个 Linux 运行用户，由 systemd 管理一套 daemon 和其托管的微信，使用全机共享锁拒绝重复启动。不同 Linux 用户通过同一个 HTTP 服务调用。暂不提供多 profile 管理或同账号多实例登录支持。
 
-这一约束覆盖本项目管理的实例，不能阻止其他用户手动运行官方微信或在其他机器登录同账号。现已实现托管启动、固定用户校验和全机共享锁；当前支持登录管理、界面读取、草稿写入、文字和 PNG/JPEG 图片发送。
+这一约束覆盖本项目管理的实例，不能阻止其他用户手动运行官方微信或在其他机器登录同账号。现已实现托管启动、固定用户校验和全机共享锁；当前支持登录管理、界面读取、草稿写入、文字、PNG/JPEG 图片和单文件发送。
 
 ## 当前状态
 
@@ -36,6 +36,7 @@ HTTP 调用方
 - 已加入草稿文字写入与逐字回读核对，已有非空草稿时拒绝覆盖。
 - 已加入单次点击发送及界面结果核对；证据不足时返回结果未知，不自动重发。
 - 已加入 PNG/JPEG 图片发送，单张上限 100 MiB，大图通过 X11 INCR 分块传输。
+- 已加入单文件流式上传与发送，上限 100 MiB，提交后延迟清理源文件。
 
 ## Linux 安装与运行
 
@@ -107,6 +108,7 @@ curl 'http://127.0.0.1:18700/v1/messages/current?limit=20'
 | `POST /v1/messages/draft` | 空输入框写入文字并完整回读，不发送 |
 | `POST /v1/messages/send` | 空输入框准备文字，点击一次发送并观察界面结果 |
 | `POST /v1/messages/send-image` | 上传 PNG/JPEG，空输入框粘贴图片并提交一次 |
+| `POST /v1/messages/send-file` | 流式上传单个文件，空输入框粘贴文件 URI 并提交一次 |
 
 `limit` 范围为 1–100，默认 20，取已加载列表的最后 N 项并保持 UI 顺序。结果包含微信仍通过 AT-SPI 暴露的视口外列表项。历史记录的加载由微信控制。
 
@@ -144,6 +146,25 @@ curl -X POST 'http://127.0.0.1:18700/v1/messages/send-image?kind=file_transfer' 
 成功响应的 `state` 为 `accepted_by_ui`，包含 `chat`、`media_type`、`bytes`、`width`、`height`、`captured_at_unix_ms` 和 `confirmation_source`。`image_prepare_unknown` 表示粘贴可能已生效，应检查草稿后再决定后续操作。`send_outcome_unknown` 表示发送结果未确认，应检查会话后再决定后续操作。
 
 准备阶段因窗口或会话变化返回 409 时，也可能已留下图片草稿，应先检查输入框。首张粘贴的窗口误失效已复现并修复：Qt 会创建一个 3×3 的隐藏辅助窗口，创建通知本身不再使窗口校验失效，映射显示等变化仍使其失效。修复后，新进程首张 PNG 已使用删除事件确认受理。此前 PNG、JPEG 和大 PNG 的热路径各一次实测均为 10 次 D-Bus 调用。
+
+## 文件发送
+
+`POST /v1/messages/send-file?kind=file_transfer&filename=report.txt` 接收原始文件字节。按名称选择目标使用 `kind=name&name=...&filename=...`。查询参数中的中文及特殊字符需要 URL 编码。
+
+```bash
+curl -X POST 'http://127.0.0.1:18700/v1/messages/send-file?kind=file_transfer&filename=report.txt' \
+  -H 'Content-Type: application/octet-stream' --upload-file ./report.txt
+```
+
+一次只支持一个非空文件，最大 100 MiB（104,857,600 字节）。文件名为一个有效 basename，UTF-8 长度不超过 255 字节，不接受路径分隔符或控制字符。超限返回 HTTP 413 `file_too_large`；参数、空文件或上传断流返回 HTTP 400 `invalid_file`；无法暂存返回 HTTP 507 `file_storage_unavailable`。大小按实际流入字节累计，支持没有 Content-Length 的分块上传。上传和排队中的文件最多八份，容量不足返回 `ui_busy`。
+
+文件流式写入本运行用户的专用暂存目录，目录权限 0700、文件权限 0600，整个文件不会装入 daemon 内存。文件 URI 通过现有 X11 剪贴板逻辑粘贴；准备和发送共用图片的单附件流程。正常复用路径为 10 次 D-Bus 调用，通过同输入框的插入、删除事件处理附件，不读取消息行或左侧会话行。
+
+未进入粘贴阶段的失败或取消请求会清理暂存文件。进入粘贴阶段后，无论成功还是结果未知，源文件从命令结束起保留 24 小时，由一个后台任务每 10 分钟回收。正式 daemon 启动时也初始化清理，正在上传、排队和执行的文件不会被回收。Linux 默认目录为 `/tmp/wechat-ui-daemon-files-<UID>/`，遵循运行环境的临时目录设置。
+
+文件发送成功返回 `accepted_by_ui`，包含 `chat`、`filename`、`bytes`、`captured_at_unix_ms`、`confirmation_source`。已有草稿时拒绝覆盖。`file_prepare_unknown` 表示粘贴可能已生效，`send_outcome_unknown` 表示提交结果未确认，两者均需要先检查界面，不自动重发。
+
+中文微信实测 29 字节文本和恰好 100 MiB 文件各一次，均通过删除事件确认受理；每次 10 次 D-Bus、零控件树扫描。小文件 RTT 约 95 ms；大文件 RTT 约 931 ms，其中上传暂存约 858 ms，UI 操作约 60 ms。两份源文件在响应后均仍可读。这些单次样本用于功能和调用数量验证。
 
 ## 实例状态与读取更新
 
