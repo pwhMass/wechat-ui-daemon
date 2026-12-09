@@ -347,7 +347,7 @@ mod tests {
         let label = add(&mut s, Some(panel), "label", "登录出现错误，请你重新登录。");
         let button = add(&mut s, Some(panel), "button", "我知道了");
         assert_eq!(status(&s).state, LoginState::LoginRequired);
-        assert_eq!(notice::target(&s).unwrap().name, "我知道了");
+        assert_eq!(notice::target(&s).unwrap().button.name, "我知道了");
         assert_eq!(
             plan(&s, LoginMethod::Auto).unwrap_err(),
             ReadError::PopupBlocked

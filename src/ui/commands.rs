@@ -91,6 +91,12 @@ pub(super) async fn read_capture(config: &Backend, limit: usize) -> Result<UiSna
 enum XAction {
     Focus,
     Click,
+    LoginNotice {
+        #[cfg(target_os = "linux")]
+        focus: bool,
+        #[cfg(target_os = "linux")]
+        anchor: Target,
+    },
     #[cfg(target_os = "linux")]
     NavigateFocus,
     #[cfg(target_os = "linux")]
@@ -155,6 +161,13 @@ async fn x_action(config: &Backend, target: Target, action: XAction) -> Result<V
                     match action {
                         XAction::Focus | XAction::SendFocus { .. } => "x11_focus",
                         XAction::Click | XAction::SendClick { .. } => "x11_click",
+                        XAction::LoginNotice { focus, .. } => {
+                            if focus {
+                                "login_notice_focus"
+                            } else {
+                                "login_notice_click"
+                            }
+                        }
                         XAction::NavigateFocus => "navigation_focus",
                         XAction::NavigateClick { .. } => "navigation_click",
                         XAction::Qr => "qr_pixels",
@@ -171,6 +184,10 @@ async fn x_action(config: &Backend, target: Target, action: XAction) -> Result<V
                         }
                         XAction::NavigateClick { popup } => {
                             x11::click_search(&bound_config, &target, *popup).map(|_| Vec::new())
+                        }
+                        XAction::LoginNotice { focus, anchor } => {
+                            x11::login_notice(&bound_config, &target, anchor, *focus)
+                                .map(|_| Vec::new())
                         }
                         XAction::Click | XAction::SendClick { .. } => {
                             // 文件传输助手实测文字发送可零延迟释放。导航和登录继续留 20 ms。

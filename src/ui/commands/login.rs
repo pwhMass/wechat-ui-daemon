@@ -114,12 +114,12 @@ async fn dismiss_login_error(
     let Some(target) = login::notice::target(&snapshot) else {
         return Ok(snapshot);
     };
-    x_action(config, target.clone(), XAction::Focus).await?;
+    notice_action(config, &target, true).await?;
     let fresh = capture(config).await?;
     if fresh.pid != snapshot.pid || login::notice::target(&fresh).as_ref() != Some(&target) {
         return Err(ReadError::WindowChanged);
     }
-    x_action(config, target, XAction::Click).await?;
+    notice_action(config, &target, false).await?;
     let end = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
         let after = tokio::time::timeout_at(end, capture(config))
@@ -137,4 +137,28 @@ async fn dismiss_login_error(
         }
         telemetry::sleep(Duration::from_millis(100)).await;
     }
+}
+
+async fn notice_action(
+    config: &Backend,
+    target: &login::notice::NoticeTarget,
+    focus: bool,
+) -> Result<(), ReadError> {
+    let action = if let Some(anchor) = &target.anchor {
+        #[cfg(not(target_os = "linux"))]
+        let _ = anchor;
+        XAction::LoginNotice {
+            #[cfg(target_os = "linux")]
+            focus,
+            #[cfg(target_os = "linux")]
+            anchor: anchor.clone(),
+        }
+    } else if focus {
+        XAction::Focus
+    } else {
+        XAction::Click
+    };
+    x_action(config, target.button.clone(), action)
+        .await
+        .map(|_| ())
 }

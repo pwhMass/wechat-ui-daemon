@@ -305,10 +305,9 @@ impl Desktop {
         Err(ReadError::WindowChanged)
     }
 
-    /// A search popup is a separate managed Qt transient window. Permit exactly
-    /// that same-process, same-main-window, matching-geometry surface; every other
-    /// overlapping window is still rejected. Never use this exception for sends.
-    fn search_popup(&self, pid: u32, expected: Rect) -> Result<Window, ReadError> {
+    /// Locate one same-process Qt transient belonging to the verified anchor.
+    /// Callers must separately recognize its UI content; sends never use this.
+    fn transient_popup(&self, pid: u32, expected: Rect) -> Result<Window, ReadError> {
         let mut matches = Vec::new();
         for window in self
             .property32(self.root, "_NET_CLIENT_LIST")?
@@ -336,7 +335,7 @@ impl Desktop {
             if !same_popup_geometry(expected, actual) {
                 continue;
             }
-            matches.push(self.root_child(window)?);
+            matches.push(window);
         }
         match matches.as_slice() {
             [window] => Ok(*window),
@@ -400,6 +399,10 @@ pub(super) struct FocusedWindow {
 
 pub(super) fn focus(config: &UiConfig, target: &Target) -> Result<FocusedWindow, ReadError> {
     let desktop = Desktop::connect(config, target)?;
+    focus_desktop(&desktop)
+}
+
+fn focus_desktop(desktop: &Desktop) -> Result<FocusedWindow, ReadError> {
     // 通过窗口管理器请求激活，随后观察活动窗口属性；请求成功不等于焦点已切换完成。
     let event = ClientMessageEvent::new(
         32,
@@ -469,18 +472,36 @@ fn click_with_popup(
     before_press: impl FnOnce() -> Result<(), ReadError>,
 ) -> Result<(), ReadError> {
     let desktop = Desktop::connect(config, target)?;
+    let popup = popup
+        .map(|popup| {
+            let expected = map_bounds(target.frame, popup, desktop.physical)?;
+            desktop.root_child(desktop.transient_popup(config.find_process()?, expected)?)
+        })
+        .transpose()?;
+    click_desktop(
+        &desktop,
+        target,
+        release_delay_ms,
+        focused,
+        popup,
+        before_press,
+    )
+}
+
+fn click_desktop(
+    desktop: &Desktop,
+    target: &Target,
+    release_delay_ms: u32,
+    focused: Option<FocusedWindow>,
+    popup: Option<Window>,
+    before_press: impl FnOnce() -> Result<(), ReadError>,
+) -> Result<(), ReadError> {
     if focused
         .is_some_and(|window| window.id != desktop.window || window.geometry != desktop.physical)
     {
         return Err(ReadError::WindowChanged);
     }
     let area = map_bounds(target.frame, target.bounds, desktop.physical)?;
-    let popup = popup
-        .map(|popup| {
-            let expected = map_bounds(target.frame, popup, desktop.physical)?;
-            desktop.search_popup(config.find_process()?, expected)
-        })
-        .transpose()?;
     desktop.unobscured(area, popup)?;
     if desktop
         .property32(desktop.root, "_NET_ACTIVE_WINDOW")?
@@ -541,6 +562,28 @@ fn click_with_popup(
         return Err(ReadError::ActionOutcomeUnknown);
     }
     Ok(())
+}
+
+/// Only login::notice's exact modal matcher supplies this path. The modal may
+/// extend beyond the login frame; PID, transient owner and geometry must all
+/// identify one visible X11 window before it receives focus or a click.
+pub(super) fn login_notice(
+    config: &UiConfig,
+    target: &Target,
+    anchor: &Target,
+    focus: bool,
+) -> Result<(), ReadError> {
+    let mut desktop = Desktop::connect(config, anchor)?;
+    let expected = map_coordinates(anchor.frame, target.frame, desktop.physical)?;
+    let window = desktop.transient_popup(config.find_process()?, expected)?;
+    desktop.physical = desktop.geometry(window)?;
+    desktop.window = window;
+    desktop.top = desktop.root_child(window)?;
+    if focus {
+        focus_desktop(&desktop).map(|_| ())
+    } else {
+        click_desktop(&desktop, target, 20, None, None, || Ok(()))
+    }
 }
 
 pub(super) fn qr_png(config: &UiConfig, target: &Target) -> Result<Vec<u8>, ReadError> {
@@ -635,7 +678,18 @@ fn same_popup_geometry(expected: Rect, actual: Rect) -> bool {
 }
 
 fn map_bounds(frame: Rect, inner: Rect, physical: Rect) -> Result<Rect, ReadError> {
-    if !frame.contains(inner) || !physical.has_area() {
+    if !frame.contains(inner) {
+        return Err(ReadError::WindowChanged);
+    }
+    let area = map_coordinates(frame, inner, physical)?;
+    if !physical.contains(area) {
+        return Err(ReadError::WindowChanged);
+    }
+    Ok(area)
+}
+
+fn map_coordinates(frame: Rect, inner: Rect, physical: Rect) -> Result<Rect, ReadError> {
+    if !frame.has_area() || !inner.has_area() || !physical.has_area() {
         return Err(ReadError::WindowChanged);
     }
     // AT-SPI 给出的坐标可能经过 DPI 缩放，不能直接当作 X11 像素点击。
@@ -645,22 +699,33 @@ fn map_bounds(frame: Rect, inner: Rect, physical: Rect) -> Result<Rect, ReadErro
     if !(0.5..=4.0).contains(&sx) || !(0.5..=4.0).contains(&sy) || (sx / sy - 1.0).abs() > 0.03 {
         return Err(ReadError::WindowChanged);
     }
-    let x = physical.x + (f64::from(inner.x - frame.x) * sx).round() as i32;
-    let y = physical.y + (f64::from(inner.y - frame.y) * sy).round() as i32;
+    let edge = |origin: i32, offset: i64, scale: f64| {
+        let value = f64::from(origin) + (offset as f64 * scale).round();
+        if value < f64::from(i32::MIN) || value > f64::from(i32::MAX) {
+            return Err(ReadError::WindowChanged);
+        }
+        Ok(value as i32)
+    };
+    let x = edge(physical.x, i64::from(inner.x) - i64::from(frame.x), sx)?;
+    let y = edge(physical.y, i64::from(inner.y) - i64::from(frame.y), sy)?;
     // 分别换算左右、上下边界，再求宽高，避免位置与尺寸独立取整时越过窗口边缘。
-    let right = physical.x
-        + ((i64::from(inner.x) + i64::from(inner.width) - i64::from(frame.x)) as f64 * sx).round()
-            as i32;
-    let bottom = physical.y
-        + ((i64::from(inner.y) + i64::from(inner.height) - i64::from(frame.y)) as f64 * sy).round()
-            as i32;
+    let right = edge(
+        physical.x,
+        i64::from(inner.x) + i64::from(inner.width) - i64::from(frame.x),
+        sx,
+    )?;
+    let bottom = edge(
+        physical.y,
+        i64::from(inner.y) + i64::from(inner.height) - i64::from(frame.y),
+        sy,
+    )?;
     let area = Rect {
         x,
         y,
-        width: right - x,
-        height: bottom - y,
+        width: right.checked_sub(x).ok_or(ReadError::WindowChanged)?,
+        height: bottom.checked_sub(y).ok_or(ReadError::WindowChanged)?,
     };
-    if !physical.contains(area) {
+    if !area.has_area() {
         return Err(ReadError::WindowChanged);
     }
     Ok(area)
@@ -862,6 +927,73 @@ impl Drop for GeometryWatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn maps_detached_notice_edges_without_relaxing_regular_click_bounds() {
+        let frame = Rect {
+            x: 473,
+            y: 193,
+            width: 280,
+            height: 380,
+        };
+        let popup = Rect {
+            x: 472,
+            y: 296,
+            width: 282,
+            height: 174,
+        };
+        let physical = Rect {
+            x: 100,
+            y: 100,
+            width: 560,
+            height: 760,
+        };
+        assert_eq!(
+            map_coordinates(frame, popup, physical).unwrap(),
+            Rect {
+                x: 98,
+                y: 306,
+                width: 564,
+                height: 348
+            }
+        );
+        assert_eq!(
+            map_bounds(frame, popup, physical),
+            Err(ReadError::WindowChanged)
+        );
+        assert!(
+            map_coordinates(
+                frame,
+                popup,
+                Rect {
+                    width: 1000,
+                    ..physical
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            map_coordinates(
+                frame,
+                Rect {
+                    x: i32::MAX,
+                    ..popup
+                },
+                physical
+            )
+            .is_err()
+        );
+        assert!(
+            map_coordinates(
+                frame,
+                popup,
+                Rect {
+                    x: i32::MIN,
+                    ..physical
+                }
+            )
+            .is_err()
+        );
+    }
     #[test]
     fn popup_geometry_allows_dpi_rounding_but_rejects_a_different_surface() {
         let expected = Rect {
