@@ -13,6 +13,23 @@
 
 ## 安装与启动
 
+### 使用发布包
+
+在 [Releases](https://github.com/mrd2242/wechat-ui-daemon/releases) 下载同一版本的 Linux x86_64 压缩包和 `SHA256SUMS`，放在同一目录。发布包是在 Ubuntu 22.04 amd64 上构建的，包含预编译 daemon 和安装脚本。下面以 `v0.1.0` 为例。
+
+```bash
+sha256sum --check SHA256SUMS
+tar -xzf wechat-ui-daemon-v0.1.0-linux-x86_64.tar.gz
+cd wechat-ui-daemon-v0.1.0-linux-x86_64
+sudo scripts/install-ubuntu-deps.sh --wechat-deb /path/to/WeChatLinux_x86_64.deb
+sudo scripts/install.sh --binary ./wechat-ui-daemon
+sudo systemctl start wechat-ui-daemon
+```
+
+微信安装包从[微信 Linux 官网](https://linux.weixin.qq.com/)获取。依赖脚本仅支持 Ubuntu 22.04 amd64。已经安装微信时可省略 `--wechat-deb`。
+
+### 从源码构建
+
 下面在目标 Linux 主机、仓库根目录执行。源码构建需要 Rust 工具链；依赖安装脚本不安装 Rust。
 
 ```bash
@@ -22,13 +39,16 @@ sudo scripts/install.sh --binary ./target/release/wechat-ui-daemon
 sudo systemctl start wechat-ui-daemon
 ```
 
-微信安装包从[微信 Linux 官网](https://linux.weixin.qq.com/)获取。依赖脚本仅支持 Ubuntu 22.04 amd64；已经安装微信时可省略 `--wechat-deb`，其他发行版需自行准备对应依赖。
+其他发行版需自行准备运行依赖。
+
+### 更新及运行状态
 
 安装脚本默认创建 `wechat-ui` 用户，HOME 为 `/var/lib/wechat-ui-daemon`。首次安装可用 `--user <现有用户>` 指定运行用户，用 `--wechat /absolute/path` 指定微信程序。已有配置会保留，更新时必须使用相同的运行用户，并先停止服务：
 
 ```bash
 sudo systemctl stop wechat-ui-daemon
-sudo scripts/install.sh --binary ./target/release/wechat-ui-daemon
+daemon_binary=./target/release/wechat-ui-daemon  # 使用发布包时改为 ./wechat-ui-daemon
+sudo scripts/install.sh --binary "$daemon_binary"
 sudo systemctl start wechat-ui-daemon
 # 可选：开机启动
 sudo systemctl enable wechat-ui-daemon
@@ -234,6 +254,8 @@ cargo test
 ```
 
 CI 在 Linux 上使用 Rust 1.100.0 执行格式、Clippy、全部测试目标和 release 构建；Python 3.10 / 3.14 从 wheel 安装后运行客户端和离线压测测试。CI 不登录真实微信，现场验收用例保持手动执行。
+
+发布时，将与 `Cargo.toml` 版本一致的 `vX.Y.Z` 标签推送到 GitHub。`Release Linux daemon` 工作流会测试、构建并发布 Linux 下载包。也可以在 Actions 中手动运行该工作流，先查看构建产物和校验文件。
 
 `WECHAT_UI_LOG_FORMAT=json` 配合 `RUST_LOG=info,wechat_ui_daemon::telemetry=debug` 启用请求和阶段计时；默认不输出详细计时，不记录消息正文或会话名。诊断服务器、压测和时间线见 [bench/README.md](bench/README.md)，脱敏布局样本见 [tests/fixtures/README.md](tests/fixtures/README.md)。
 
