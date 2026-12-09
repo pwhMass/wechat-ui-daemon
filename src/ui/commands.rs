@@ -10,7 +10,7 @@ mod send;
 
 pub(super) use conversation::read_target;
 pub(super) use draft::prepare_draft;
-pub(super) use login::{read_qr, start_login};
+pub(super) use login::{read_qr, read_status, start_login};
 pub(super) use media::{send_file, send_image};
 pub(super) use send::send_message;
 

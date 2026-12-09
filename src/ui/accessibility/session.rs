@@ -26,6 +26,7 @@ mod draft_access;
 mod events;
 mod intro_access;
 mod send_access;
+mod status;
 mod title;
 
 pub(in crate::ui) use checkpoints::CheckedWindow;
@@ -61,6 +62,7 @@ pub(in crate::ui) struct Session {
     write_index: Option<super::capture::Captured>,
     generation: u64,
     revision: u64,
+    status: status::StatusRegion,
 }
 
 impl Session {
@@ -76,6 +78,7 @@ impl Session {
             write_index: None,
             generation: 0,
             revision: 0,
+            status: status::StatusRegion::default(),
         }
     }
 
@@ -117,6 +120,7 @@ impl Session {
             if !owner_ok
                 || (!c.invalidation.healthy() && c.opened.elapsed() > Duration::from_secs(1))
             {
+                self.status.clear();
                 self.connected = None;
                 self.cached = None;
                 self.write_index = None;
@@ -156,6 +160,19 @@ impl Session {
             .await
     }
 
+    pub(in crate::ui) async fn login_status(
+        &mut self,
+    ) -> Result<crate::login::LoginStatus, ReadError> {
+        self.ensure().await?;
+        if let Some(status) = self.status.checked().await {
+            return Ok(status);
+        }
+        let snapshot = self
+            .capture_connected(Scope::Full, "status_unverified")
+            .await?;
+        Ok(crate::login::status(&snapshot))
+    }
+
     pub(in crate::ui) async fn messages(&mut self) -> Result<UiSnapshot, ReadError> {
         self.ensure().await?;
         self.capture_connected(Scope::Messages, "explicit_message_capture")
@@ -181,6 +198,7 @@ impl Session {
         reason: &'static str,
     ) -> Result<UiSnapshot, ReadError> {
         // 完整重同步失败后不能重新启用之前的索引。
+        self.status.clear();
         self.cached = None;
         self.write_index = None;
         let start = Instant::now();
@@ -278,6 +296,8 @@ impl Session {
         let mut output = captured.snapshot.clone();
         let complete = !output.truncated && output.issues.is_empty();
         if complete {
+            self.status
+                .remember(&captured, c.invalidation.window_revision());
             c.discovered = true;
             self.write_index = Some(captured.clone());
         }
@@ -478,6 +498,7 @@ impl Session {
     }
 
     pub(in crate::ui) async fn shutdown(&mut self) {
+        self.status.clear();
         self.cached = None;
         self.write_index = None;
         if let Some(mut c) = self.connected.take()

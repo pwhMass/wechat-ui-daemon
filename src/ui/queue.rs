@@ -6,8 +6,8 @@ use tokio::sync::{mpsc, oneshot};
 use super::{
     Backend, UiConfig,
     commands::{
-        capture, prepare_draft, read_capture, read_qr, read_target, send_file, send_image,
-        send_message, start_login,
+        capture, prepare_draft, read_capture, read_qr, read_status, read_target, send_file,
+        send_image, send_message, start_login,
     },
 };
 use crate::{
@@ -15,7 +15,7 @@ use crate::{
     error::ReadError,
     file_send::{FileRequest, FileResult},
     image_send::{ImageRequest, ImageResult},
-    login::{self, LoginMethod, LoginResult, LoginStatus, QrImage},
+    login::{LoginMethod, LoginResult, LoginStatus, QrImage},
     model::{CurrentMessages, UiSnapshot},
     send::{SendRequest, SendResult},
     telemetry::{self, Context},
@@ -233,13 +233,9 @@ impl UiService {
                             Request::Snapshot(reply) => {
                                 finish(reply, capture(&config).await, completion)
                             }
-                            Request::Status(reply) => finish(
-                                reply,
-                                capture(&config)
-                                    .await
-                                    .map(|snapshot| login::status(&snapshot)),
-                                completion,
-                            ),
+                            Request::Status(reply) => {
+                                finish(reply, read_status(&config).await, completion)
+                            }
                             Request::Qr(reply) => finish(reply, read_qr(&config).await, completion),
                             Request::Login(method, reply) => {
                                 finish(reply, start_login(&config, method).await, completion)

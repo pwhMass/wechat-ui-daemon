@@ -80,3 +80,27 @@ pub(in crate::ui) async fn start_login(
     })
     .await
 }
+
+/// Status has its own key-reference region; QR and login actions still capture their pages.
+pub(in crate::ui) async fn read_status(
+    config: &Backend,
+) -> Result<crate::login::LoginStatus, ReadError> {
+    if !config.reuse_index {
+        return capture(config)
+            .await
+            .map(|snapshot| crate::login::status(&snapshot));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            config.session.lock().await.login_status().await
+        })
+        .await
+        .unwrap_or(Err(ReadError::CaptureTimedOut))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = config;
+        Err(ReadError::UnsupportedPlatform)
+    }
+}
