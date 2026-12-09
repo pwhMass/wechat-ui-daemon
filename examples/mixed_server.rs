@@ -147,10 +147,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
     if config.pid.is_none() {
         return Err("WECHAT_UI_PID is required".into());
     }
-    let app = http::router(UiService::start(config)).layer(middleware::from_fn_with_state(
-        Arc::new(Guard { manifest, markers }),
-        restrict,
-    ));
+    let app = http::mixed_diagnostic_router(UiService::start(config)).layer(
+        middleware::from_fn_with_state(Arc::new(Guard { manifest, markers }), restrict),
+    );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:18708").await?;
     axum::serve(listener, app)
         .with_graceful_shutdown(async {

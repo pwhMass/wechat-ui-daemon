@@ -32,10 +32,7 @@ pub fn router(ui: UiService) -> Router {
 pub(crate) fn routes(ui: UiService) -> Router {
     Router::new()
         .route("/health", get(health))
-        .route("/v1/wechat/ui-tree", get(ui_tree))
-        .route("/v1/messages/current", get(current_messages))
         .route("/v1/messages/read", post(read_messages))
-        .route("/v1/messages/draft", post(prepare_draft))
         .route("/v1/messages/send", post(send_message))
         .route("/v1/messages/send-file", post(send_file))
         .route(
@@ -46,6 +43,19 @@ pub(crate) fn routes(ui: UiService) -> Router {
         .route("/v1/wechat/login/qr", get(login_qr))
         .route("/v1/wechat/login/start", post(start_login))
         .with_state(ui)
+}
+
+/// 混合压测专用；正式 daemon 不挂载控件树、current 和 draft。
+pub fn mixed_diagnostic_router(ui: UiService) -> Router {
+    crate::telemetry::http(
+        routes(ui.clone())
+            .route("/v1/wechat/ui-tree", get(ui_tree).with_state(ui.clone()))
+            .route(
+                "/v1/messages/current",
+                get(current_messages).with_state(ui.clone()),
+            )
+            .route("/v1/messages/draft", post(prepare_draft).with_state(ui)),
+    )
 }
 
 /// 诊断服务器仅暴露查询端点，避免压测配置错误触发草稿、发送或登录动作。

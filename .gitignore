@@ -8,3 +8,7 @@
 /runtime/
 /captures/
 __pycache__/
+/python/.venv/
+/python/build/
+/python/dist/
+/python/src/*.egg-info/

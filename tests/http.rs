@@ -12,8 +12,8 @@ use wechat_ui_daemon::{
 };
 
 #[tokio::test]
-async fn invalid_queries_are_structured_errors_before_accessing_ui() {
-    let app = http::router(UiService::start(UiConfig::default()));
+async fn diagnostic_invalid_queries_are_structured_errors_before_accessing_ui() {
+    let app = http::readonly_router(UiService::start(UiConfig::default()));
     for query in ["limit=0", "limit=101", "limit=-1", "limit=no", "other=1"] {
         let response = app
             .clone()
@@ -36,12 +36,7 @@ async fn invalid_queries_are_structured_errors_before_accessing_ui() {
 #[tokio::test]
 async fn unsupported_platform_does_not_report_empty_ui_success() {
     let app = http::router(UiService::start(UiConfig::default()));
-    for path in [
-        "/v1/wechat/ui-tree",
-        "/v1/messages/current",
-        "/v1/wechat/login/status",
-        "/v1/wechat/login/qr",
-    ] {
+    for path in ["/v1/wechat/login/status", "/v1/wechat/login/qr"] {
         let response = app
             .clone()
             .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
@@ -83,8 +78,8 @@ async fn invalid_login_commands_are_rejected_before_accessing_ui() {
 }
 
 #[tokio::test]
-async fn invalid_drafts_are_rejected_before_accessing_ui() {
-    let app = http::router(UiService::start(UiConfig::default()));
+async fn diagnostic_invalid_drafts_are_rejected_before_accessing_ui() {
+    let app = http::draft_diagnostic_router(UiService::start(UiConfig::default()));
     let mut bodies = vec![
         "not-json".to_owned(),
         r#"{}"#.into(),
@@ -174,8 +169,8 @@ async fn valid_send_requires_linux_ui() {
 
 #[cfg(not(target_os = "linux"))]
 #[tokio::test]
-async fn valid_draft_requires_linux_ui() {
-    let app = http::router(UiService::start(UiConfig::default()));
+async fn diagnostic_valid_draft_requires_linux_ui() {
+    let app = http::draft_diagnostic_router(UiService::start(UiConfig::default()));
     let response = app
         .oneshot(
             Request::builder()
@@ -262,10 +257,10 @@ async fn valid_target_read_with_default_limit_dispatches_to_ui() {
 
 #[cfg(not(target_os = "linux"))]
 #[tokio::test]
-async fn typed_names_are_accepted_for_read_draft_and_send() {
+async fn typed_names_are_accepted_for_read_and_send() {
     let app = http::router(UiService::start(UiConfig::default()));
     for chat_type in ["contact", "group"] {
-        for operation in ["read", "draft", "send"] {
+        for operation in ["read", "send"] {
             let mut body = serde_json::json!({"target":{"kind":"name","name":"同名目标","chat_type":chat_type}});
             if operation != "read" {
                 body["text"] = "合成内容".into();
@@ -298,4 +293,28 @@ async fn login_session_changed_is_a_structured_conflict() {
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
     let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(body["error"]["code"], "login_session_changed");
+}
+
+#[tokio::test]
+async fn production_router_only_exposes_business_operations_and_login() {
+    let app = http::router(UiService::start(UiConfig::default()));
+    for (method, path) in [
+        ("GET", "/v1/wechat/ui-tree"),
+        ("GET", "/v1/messages/current"),
+        ("POST", "/v1/messages/draft"),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
 }

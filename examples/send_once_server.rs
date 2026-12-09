@@ -79,7 +79,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         );
     }
     let ui = UiService::start(config);
-    let app = http::router(ui).layer(middleware::from_fn(restrict));
+    let app = http::mixed_diagnostic_router(ui).layer(middleware::from_fn(restrict));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:18702").await?;
     tracing::info!("single approved send diagnostic ready");
     axum::serve(listener, app)
