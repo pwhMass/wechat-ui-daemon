@@ -14,6 +14,24 @@ pub(in crate::ui) async fn read_target(
     config: &Backend,
     request: ReadRequest,
 ) -> Result<CurrentMessages, ReadError> {
+    #[cfg(target_os = "linux")]
+    if config.reuse_index {
+        let current = tokio::time::timeout(Duration::from_secs(15), async {
+            config
+                .session
+                .lock()
+                .await
+                .read_if_current(&request.target, request.limit)
+                .await
+        })
+        .await
+        .map_err(|_| ReadError::CaptureTimedOut)??;
+        if let Some(snapshot) = current {
+            return telemetry::measure_sync("parse_messages", || {
+                wechat::read_current(&snapshot, request.limit)
+            });
+        }
+    }
     // 只有目标定位和切换需要侧栏。正文采集后再核对右侧会话的归属。
     let snapshot = open_target_with(config, &request.target, CaptureKind::Navigation).await?;
     let selected = wechat::navigation::select(&snapshot, &request.target)?;

@@ -345,6 +345,35 @@ impl Session {
         }
     }
 
+    /// File Transfer has an unambiguous built-in target. Named targets still need
+    /// live sidebar uniqueness checks because different chats can share a name.
+    pub(in crate::ui) async fn read_if_current(
+        &mut self,
+        target: &wechat::ConversationTarget,
+        limit: usize,
+    ) -> Result<Option<UiSnapshot>, ReadError> {
+        if !matches!(target, wechat::ConversationTarget::FileTransfer {}) {
+            return Ok(None);
+        }
+        let current_matches = self
+            .write_index
+            .as_ref()
+            .and_then(|c| wechat::current_conversation(&c.snapshot).ok())
+            .is_some_and(|chat| wechat::navigation::matches_title(target, &chat.editor.name));
+        if !current_matches {
+            return Ok(None);
+        }
+        let snapshot = self.read(limit).await?;
+        // read() validates the live editor; a reused object can now belong to another chat.
+        if wechat::current_conversation(&snapshot)
+            .is_ok_and(|chat| wechat::navigation::matches_title(target, &chat.editor.name))
+        {
+            Ok(Some(snapshot))
+        } else {
+            Ok(None)
+        }
+    }
+
     pub(in crate::ui) async fn set_draft(
         &mut self,
         requested: &wechat::ConversationTarget,
