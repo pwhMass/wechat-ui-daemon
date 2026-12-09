@@ -4,6 +4,11 @@ on:
   push:
     tags: ['v*.*.*']
   workflow_dispatch:
+    inputs:
+      tag:
+        description: Build an existing version tag instead of the selected branch
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -21,16 +26,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.sha }}
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: '1.100.0'
       - name: Test and build on Ubuntu 22.04
+        # The lock-release test can overlap a different test that forks before exec.
         run: |
-          cargo test --locked --all-targets
+          cargo test --locked --all-targets -- --test-threads=1
           cargo build --locked --release --bin wechat-ui-daemon
       - name: Package and verify the download
         env:
-          EXPECTED_TAG: ${{ github.event_name == 'push' && github.ref_name || '' }}
+          EXPECTED_TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
         run: |
           output="$RUNNER_TEMP/release"
           bash scripts/package-release.sh ./target/release/wechat-ui-daemon "$output" "$EXPECTED_TAG"
