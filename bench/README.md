@@ -130,10 +130,10 @@ python3 bench/mixed_report.py /absolute/path/new-output
 
 ## 消息缓存失效归因
 
-诊断时可单独开启 `wechat_ui_daemon::telemetry::invalidation=trace`。它不改变原来的失效规则，不发起 UI 查询。
+诊断时可单独开启 `wechat_ui_daemon::telemetry::invalidation=trace`。它不额外改变失效规则，不发起 UI 查询。
 
 `message_invalidation` 记录 `watch_id`、消息版本 `version`、`invalidated`、来源 `source`、接口/信号、受限的 detail、区域及对象指纹；X11 属性通知另带数字 `window` / `atom`，不在事件处理线程查询属性名称或值。被过滤的通知也会记录，但不推进版本。未知信号名、detail 归为 `other`，不保存任意正文、属性值或原始对象路径。
 
 `message_cache_revision` 将读请求与该版本对应：`phase=reuse` 的 `cached_version < current_version` 时，取同一 `watch_id` 中 `(cached_version, current_version]` 的所有失效记录；`phase=capture` 披露采集期间版本是否变化。不同监听实例的版本不能直接比较。后台事件没有强行挂到某条 HTTP 请求上。
 
-区域映射只在此 TRACE 模式下从已有索引生成；它还利用已有列表子引用标记未采样的行，不读取更多节点。对象指纹与逐调用 TRACE 使用同一个计算方法。版本区间若有日志缺口，应报告缺口，不猜测触发事件。
+区域映射用于正常失效判定，在完整定位或局部定位成功后从已有索引生成，关闭 TRACE 时同样生效；它还利用已有列表子引用标记未采样的行，不读取更多节点。已知 `other_button` / `other_known` 的 `StateChanged(showing)` 不推进消息版本；消息列表、消息行及未知来源保持保守失效。文本/名称、结构和 defunct 等变化仍失效。事件处理按 sender/path 借用查询区域表，不为每条事件分配新的路径字符串。对象指纹与逐调用 TRACE 使用同一个计算方法。版本区间若有日志缺口，应报告缺口，不猜测触发事件。

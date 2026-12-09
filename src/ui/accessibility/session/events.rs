@@ -17,9 +17,10 @@ use std::{
 };
 use tokio::sync::oneshot;
 
+mod regions;
 mod trace;
+pub(super) use regions::source_regions;
 use trace::signal_cause;
-pub(super) use trace::source_regions;
 
 pub(super) struct EventWatch {
     stop: Option<oneshot::Sender<()>>,
@@ -136,8 +137,8 @@ impl EventWatch {
     }
 }
 
-// Only suppress events whose semantics and source are known to be editor-only.
-// Unknown sources and body/structure changes retain conservative invalidation.
+// Only showing changes from known non-message controls are suppressed. Names,
+// structure, defunct states and all unknown/message sources remain conservative.
 fn invalidates_messages(message: &Message, state: &Invalidation) -> bool {
     let header = message.header();
     let interface = header.interface().map(|v| v.as_str());
@@ -147,29 +148,37 @@ fn invalidates_messages(message: &Message, state: &Invalidation) -> bool {
     if interface != Some("org.a11y.atspi.Event.Object") {
         return true;
     }
-    let own_editor = header
+    let region = header
         .sender()
         .zip(header.path())
-        .is_some_and(|(sender, path)| state.is_editor(sender.as_str(), path.as_str()));
-    if !own_editor {
+        .map_or("unknown", |(s, p)| {
+            state.event_region(s.as_str(), p.as_str())
+        });
+    let member = header.member().map(|v| v.as_str());
+    if member == Some("StateChanged") && matches!(region, "other_button" | "other_known") {
+        return !kind_matches(message, |kind| kind == "showing");
+    }
+    if region != "editor" {
         return true;
     }
-    match header.member().map(|v| v.as_str()) {
+    match member {
         Some("TextChanged" | "TextCaretMoved" | "TextSelectionChanged") => false,
-        Some("StateChanged") => {
-            let body = message.body();
-            let harmless = |kind: &str| matches!(kind, "focused" | "showing" | "visible");
-            !body
-                .deserialize::<EventBodyQtBorrowed<'_>>()
-                .map(|b| harmless(b.kind))
-                .or_else(|_| {
-                    body.deserialize::<EventBodyBorrowed<'_>>()
-                        .map(|b| harmless(b.kind))
-                })
-                .unwrap_or(false)
-        }
+        Some("StateChanged") => !kind_matches(message, |kind| {
+            matches!(kind, "focused" | "showing" | "visible")
+        }),
         _ => true,
     }
+}
+
+fn kind_matches(message: &Message, matches: impl Fn(&str) -> bool) -> bool {
+    let body = message.body();
+    body.deserialize::<EventBodyQtBorrowed<'_>>()
+        .map(|b| matches(b.kind))
+        .or_else(|_| {
+            body.deserialize::<EventBodyBorrowed<'_>>()
+                .map(|b| matches(b.kind))
+        })
+        .unwrap_or(false)
 }
 
 fn changes_window(message: &Message, root: &ObjectRefOwned) -> bool {
@@ -267,6 +276,96 @@ mod tests {
     use super::trace::safe_detail;
     use super::*;
     use atspi::events::{EventBodyOwned, EventBodyQtOwned};
+
+    #[test]
+    fn showing_filter_is_limited_to_known_non_message_controls() {
+        for region in [
+            "other_button",
+            "other_known",
+            "messages",
+            "message_row",
+            "sidebar",
+            "sidebar_row",
+            "editor_child",
+            "window",
+            "application_root",
+            "chat_title",
+            "search",
+            "other_label",
+            "unknown",
+        ] {
+            let state = Invalidation::default();
+            if region != "unknown" {
+                state.bind_regions(vec![((":1.5".into(), "/source".into()), region)]);
+            }
+            for value in [0, 1] {
+                for (member, kind) in [
+                    ("StateChanged", "showing"),
+                    ("StateChanged", "visible"),
+                    ("StateChanged", "defunct"),
+                    ("StateChanged", "enabled"),
+                    ("PropertyChange", "accessible-name"),
+                    ("ChildrenChanged", "add"),
+                ] {
+                    let mut qt = EventBodyQtOwned::default();
+                    qt.kind = kind.into();
+                    qt.detail1 = value;
+                    let mut standard = EventBodyOwned::default();
+                    standard.kind = kind.into();
+                    standard.detail1 = value;
+                    let signal = || {
+                        Message::signal("/source", "org.a11y.atspi.Event.Object", member)
+                            .unwrap()
+                            .sender(":1.5")
+                            .unwrap()
+                    };
+                    let dirty = !(matches!(region, "other_button" | "other_known")
+                        && member == "StateChanged"
+                        && kind == "showing");
+                    for message in [
+                        signal().build(&qt).unwrap(),
+                        signal().build(&standard).unwrap(),
+                    ] {
+                        assert_eq!(
+                            invalidates_messages(&message, &state),
+                            dirty,
+                            "{region} {member} {kind} {value}"
+                        );
+                    }
+                }
+            }
+            let malformed =
+                Message::signal("/source", "org.a11y.atspi.Event.Object", "StateChanged")
+                    .unwrap()
+                    .sender(":1.5")
+                    .unwrap()
+                    .build(&())
+                    .unwrap();
+            assert!(invalidates_messages(&malformed, &state));
+        }
+    }
+
+    #[test]
+    fn source_membership_is_replaced_and_owned_by_the_sender() {
+        let state = Invalidation::default();
+        let mut body = EventBodyQtOwned::default();
+        body.kind = "showing".into();
+        let signal = |sender| {
+            Message::signal("/source", "org.a11y.atspi.Event.Object", "StateChanged")
+                .unwrap()
+                .sender(sender)
+                .unwrap()
+                .build(&body)
+                .unwrap()
+        };
+        state.bind_regions(vec![((":1.5".into(), "/source".into()), "other_button")]);
+        assert!(!invalidates_messages(&signal(":1.5"), &state));
+        assert!(invalidates_messages(&signal(":1.6"), &state));
+        state.bind_regions(vec![((":1.5".into(), "/source".into()), "message_row")]);
+        assert!(invalidates_messages(&signal(":1.5"), &state));
+        state.bind_regions(vec![]);
+        assert!(invalidates_messages(&signal(":1.5"), &state));
+    }
 
     #[test]
     fn diagnostic_metadata_excludes_nonstandard_payload_text() {

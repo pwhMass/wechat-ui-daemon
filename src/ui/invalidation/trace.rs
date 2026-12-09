@@ -5,14 +5,10 @@ use std::sync::{
     OnceLock,
     atomic::{AtomicU64, Ordering},
 };
-#[cfg(target_os = "linux")]
-use std::{collections::HashMap, sync::Mutex};
 
 #[derive(Default)]
 pub(super) struct TraceState {
     id: OnceLock<u64>,
-    #[cfg(target_os = "linux")]
-    regions: Mutex<HashMap<(String, String), &'static str>>,
 }
 #[derive(Default)]
 pub(in crate::ui) struct Change<'a> {
@@ -54,23 +50,5 @@ impl Invalidation {
             region=cause.region,
             object_id=cause.object_id.map(|id|format!("{id:016x}")).as_deref().unwrap_or(""),
             window=cause.window.unwrap_or(0), atom=cause.atom.unwrap_or(0));
-    }
-    #[cfg(target_os = "linux")]
-    pub(in crate::ui) fn bind_regions(&self, regions: Vec<((String, String), &'static str)>) {
-        *self.trace.regions.lock().unwrap_or_else(|e| e.into_inner()) =
-            regions.into_iter().collect();
-    }
-    #[cfg(target_os = "linux")]
-    pub(in crate::ui) fn event_region(&self, sender: &str, path: &str) -> &'static str {
-        if self.is_editor(sender, path) {
-            return "editor";
-        }
-        self.trace
-            .regions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&(sender.into(), path.into()))
-            .copied()
-            .unwrap_or("unknown")
     }
 }

@@ -10,6 +10,8 @@ use std::{
 };
 use tokio::sync::watch;
 
+#[cfg(target_os = "linux")]
+mod regions;
 mod trace;
 pub(super) use trace::Change;
 #[cfg(target_os = "linux")]
@@ -128,7 +130,7 @@ pub(super) struct Invalidation {
     version: AtomicU64,
     trace: trace::TraceState,
     #[cfg(target_os = "linux")]
-    editor_source: Mutex<Option<(String, String)>>,
+    regions: regions::Regions,
     window_version: AtomicU64,
     last_window_change: Mutex<Option<WindowChange>>,
     client_window: AtomicU64,
@@ -176,19 +178,6 @@ impl Invalidation {
     #[cfg(target_os = "linux")]
     pub(super) fn notify_media_insert(&self, change: EditorTextChange) {
         self.media_updates.send_replace(Some(change));
-    }
-    #[cfg(target_os = "linux")]
-    pub(super) fn bind_editor(&self, sender: &str, path: &str) {
-        *self.editor_source.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some((sender.into(), path.into()));
-    }
-    #[cfg(target_os = "linux")]
-    pub(super) fn is_editor(&self, sender: &str, path: &str) -> bool {
-        self.editor_source
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .is_some_and(|(s, p)| s == sender && p == path)
     }
     pub(super) fn changed(&self) {
         self.changed_by(Change {

@@ -5,78 +5,9 @@ use crate::{
     ui::invalidation::{Change, Invalidation},
 };
 use atspi::{
-    ObjectRefOwned,
     events::{EventBodyBorrowed, EventBodyQtBorrowed},
     zbus::Message,
 };
-
-pub(in crate::ui::accessibility::session) fn source_regions(
-    captured: &crate::ui::accessibility::capture::Captured,
-) -> Vec<((String, String), &'static str)> {
-    let snapshot = &captured.snapshot;
-    let chat = crate::wechat::current_conversation(snapshot).ok();
-    let editor = chat.as_ref().map(|c| c.editor.id);
-    let messages = chat.as_ref().map(|c| c.list.id);
-    let sidebar = crate::wechat::navigation::sidebar(snapshot)
-        .ok()
-        .map(|n| n.id);
-    let send_buttons = crate::send::regions::Regions::new(snapshot)
-        .map(|r| r.buttons)
-        .unwrap_or_default();
-    let mut areas = Vec::new();
-    let mut regions = Vec::new();
-    let mut add = |reference: &ObjectRefOwned, area| {
-        if let Some(sender) = reference.name_as_str() {
-            regions.push(((sender.into(), reference.path_as_str().into()), area));
-        }
-    };
-    for n in &snapshot.nodes {
-        let inherited = n.parent.and_then(|id| areas.get(id)).copied();
-        let area = if Some(n.id) == editor {
-            "editor"
-        } else if Some(n.id) == messages {
-            "messages"
-        } else if Some(n.id) == sidebar {
-            "sidebar"
-        } else if matches!(inherited, Some("editor" | "editor_child")) {
-            "editor_child"
-        } else if matches!(inherited, Some("messages" | "message_row")) {
-            "message_row"
-        } else if matches!(inherited, Some("sidebar" | "sidebar_row")) {
-            "sidebar_row"
-        } else if send_buttons.contains(&n.id) {
-            "send_button"
-        } else if n.role == "text" && ["搜索", "Search"].contains(&n.name.as_str()) {
-            "search"
-        } else if n.role == "application" {
-            "application_root"
-        } else if n.role == "frame" {
-            "window"
-        } else if n.role == "label" && chat.as_ref().is_some_and(|c| c.editor.name == n.name) {
-            "chat_title"
-        } else if n.role == "button" {
-            "other_button"
-        } else if n.role == "label" {
-            "other_label"
-        } else {
-            "other_known"
-        };
-        areas.push(area);
-        add(&captured.objects[n.id], area);
-        let child_area = match area {
-            "editor" => Some("editor_child"),
-            "messages" => Some("message_row"),
-            "sidebar" => Some("sidebar_row"),
-            _ => None,
-        };
-        if let Some(child_area) = child_area {
-            for child in &captured.children[n.id] {
-                add(child, child_area);
-            }
-        }
-    }
-    regions
-}
 
 pub(super) fn signal_cause(message: &Message, state: &Invalidation) -> Change<'static> {
     let header = message.header();

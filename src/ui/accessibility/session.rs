@@ -308,10 +308,9 @@ impl Session {
                     c.invalidation.bind_editor(sender, reference.path_as_str());
                 }
             }
-            if crate::ui::invalidation::trace_enabled() {
-                c.invalidation
-                    .bind_regions(events::source_regions(&captured));
-            }
+            // Region membership is part of cache policy even when TRACE is off.
+            c.invalidation
+                .bind_regions(events::source_regions(&captured));
             c.discovered = true;
             self.write_index = Some(captured.clone());
         }
