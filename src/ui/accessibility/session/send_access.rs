@@ -57,9 +57,14 @@ impl SendAccess {
         let proxy = object::text_proxy(&self.seed.bus, editor_ref)
             .await
             .map_err(|_| ReadError::DraftEditorUnavailable)?;
-        if telemetry::node_call("editor", "Text.CharacterCount", proxy.character_count())
-            .await
-            .map_err(|_| ReadError::DraftEditorUnavailable)?
+        if telemetry::node_call_on(
+            "editor",
+            "Text.CharacterCount",
+            proxy.inner(),
+            proxy.character_count(),
+        )
+        .await
+        .map_err(|_| ReadError::DraftEditorUnavailable)?
             != 0
         {
             return Err(ReadError::DraftNotEmpty);
@@ -105,9 +110,10 @@ impl SendAccess {
             .await
             .map_err(|_| ReadError::AttachmentPrepareUnknown)?;
         // 只读一次全文就能排除额外文字或多个附件，不先查询 CharacterCount。
-        let body = telemetry::node_call("editor", "Text.GetText", text.get_text(0, -1))
-            .await
-            .map_err(|_| ReadError::AttachmentPrepareUnknown)?;
+        let body =
+            telemetry::node_call_on("editor", "Text.GetText", text.inner(), text.get_text(0, -1))
+                .await
+                .map_err(|_| ReadError::AttachmentPrepareUnknown)?;
         if body != "\u{fffc}" {
             return Err(ReadError::AttachmentPrepareUnknown);
         }
@@ -229,18 +235,27 @@ impl SendAccess {
             let text = object::text_proxy(bus, editor_ref)
                 .await
                 .map_err(|_| ReadError::IncompleteSnapshot)?;
-            let count =
-                telemetry::node_call("editor", "Text.CharacterCount", text.character_count())
-                    .await
-                    .map_err(|_| ReadError::IncompleteSnapshot)?;
+            let count = telemetry::node_call_on(
+                "editor",
+                "Text.CharacterCount",
+                text.inner(),
+                text.character_count(),
+            )
+            .await
+            .map_err(|_| ReadError::IncompleteSnapshot)?;
             // 用微信实际报告的 UTF-16 长度读全文，避免只读预期长度时漏掉多余的后缀。
             if usize::try_from(count).ok() != Some(expected_count) {
                 return Err(ReadError::DraftOutcomeUnknown);
             }
             editor_node.text = Some(
-                telemetry::node_call("editor", "Text.GetText", text.get_text(0, count))
-                    .await
-                    .map_err(|_| ReadError::IncompleteSnapshot)?,
+                telemetry::node_call_on(
+                    "editor",
+                    "Text.GetText",
+                    text.inner(),
+                    text.get_text(0, count),
+                )
+                .await
+                .map_err(|_| ReadError::IncompleteSnapshot)?,
             );
             editor_node.text_truncated = false;
             let [button] = self.regions.buttons.as_slice() else {
@@ -426,9 +441,14 @@ impl SendEditor {
                 .await
                 .map_err(|_| ReadError::AccessibilityUnavailable)?;
             let count = telemetry::measure("send_editor_character_count", async {
-                telemetry::node_call("editor", "Text.CharacterCount", text.character_count())
-                    .await
-                    .map_err(|_| ReadError::AccessibilityUnavailable)
+                telemetry::node_call_on(
+                    "editor",
+                    "Text.CharacterCount",
+                    text.inner(),
+                    text.character_count(),
+                )
+                .await
+                .map_err(|_| ReadError::AccessibilityUnavailable)
             })
             .await?;
             telemetry::region_stats(1);
@@ -442,7 +462,7 @@ impl SendEditor {
                 .await
                 .map_err(|_| ReadError::AccessibilityUnavailable)?;
             let name = telemetry::measure("send_editor_name", async {
-                telemetry::node_call("editor", "Accessible.Name", proxy.name())
+                telemetry::node_call_on("editor", "Accessible.Name", proxy.inner(), proxy.name())
                     .await
                     .map_err(|_| ReadError::AccessibilityUnavailable)
             })

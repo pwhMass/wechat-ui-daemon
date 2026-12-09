@@ -103,3 +103,27 @@ HTTP RTT 不包含外部清理时间，因此不据此宣称持续发送/写入�
 `examples/send_once_server.rs` 是特定手动验收入口：仅允许向文件传输助手发送固定文字“发送性能测试-001”，监听 loopback 18702。服务端持久标记在转交业务流程前创建，存在时拒绝重复提交；本次标记已用，不删除重跑。它不开放任意正文或其他写入操作，默认 bench_server 仍不支持发送。
 
 单条结果及计时见本地研究文档第 23 篇。一次成功不足以推导发送 p95 或异常率；下一条真实发送应另行明确目标与正文，不把只读/草稿压测脚本扩展为自动重试发送。
+
+## 有限混合场景 MX02
+
+`mixed.py` 的默认动作仅生成离线计划；`--execute --allow-send` 才执行。固定样本包括文字、PNG/JPEG、小文件、草稿冲突、无效参数、同目标读取、好友/群切换、6.2 秒空闲、4 路跨会话读写及 16 路读取突发。当前计划 60 个 HTTP 请求，正常预期七次实际发送；三个发送请求预期被非空草稿拒绝。发送和草稿只指向文件传输助手，其他三个已配置目标只读。
+
+```bash
+python3 bench/mixed.py --plan /absolute/path/manifest.json
+cargo build --locked --release --example mixed_server
+WECHAT_UI_PID=<已有微信PID> \
+  WECHAT_MIXED_MANIFEST=/absolute/path/manifest.json \
+  WECHAT_MIXED_MARKERS=/absolute/path/new-private-markers \
+  target/release/examples/mixed_server
+# 在微信同一 Linux 用户下执行；需 Python Gio。先明确授权本轮实际消息。
+python3 bench/mixed.py --execute --allow-send --output /absolute/path/new-output
+python3 bench/mixed_report.py /absolute/path/new-output
+```
+
+受限服务器只监听 127.0.0.1:18708，逐项核对 run ID、case ID、路径、方法和原始字节。每项持久标记只接受一次，不删除后重跑；新一轮需新计划和样本编号。客户端输出目录必须不存在，异常不自动重试；并发阶段会先等待所有已发请求排空。套件开始前确认没有原草稿，结束仅清理精确匹配的本轮草稿。查询使用的真实消息正文、完整控件树和聊天名不会写入结果。
+
+`atspi_editor.py` 共用于旧草稿验收与混合测试。它的初始化和精确草稿清理在 HTTP 计时外，调用不计入 daemon 单请求 D-Bus 统计。其余 UI 请求应暂停，测试不得与另一个操作客户端交错。
+
+逐次 TRACE 日志的 `object_id` 是已有代理 destination/path 的指纹，仅在 TRACE 下计算，没有额外 IPC。相同用途标签可以对应不同节点；汇总只将相同指纹和方法的多次读取列为重复候选，跨动作复核仍可能有必要。原始记录、触发原因和源码共同决定哪些通信可删。
+
+`mixed_report.py` 将客户端与 `server.jsonl` 合并，输出每请求 RTT、排队、D-Bus、控件扫描、局部节点数和重复候选。可用 `--template <旧时间线HTML> --html <新HTML>` 复用本地时间线布局；传入数据必须脱敏。对象指纹只用于诊断，不参与控件校验或缓存有效性判断。

@@ -41,7 +41,13 @@ pub(super) async fn read_node(
     let children = if skip_children {
         Vec::new()
     } else {
-        telemetry::node_call(control, "Accessible.GetChildren", proxy.get_children()).await?
+        telemetry::node_call_on(
+            control,
+            "Accessible.GetChildren",
+            proxy.inner(),
+            proxy.get_children(),
+        )
+        .await?
     };
     Ok(Some((node, children)))
 }
@@ -58,17 +64,27 @@ pub(super) async fn read_node_properties<'a>(
         return Ok(None);
     }
     let proxy = accessible_proxy(bus, object).await?;
-    let role = telemetry::node_call(control, "Accessible.GetRole", proxy.get_role())
-        .await?
-        .to_string();
+    let role = telemetry::node_call_on(
+        control,
+        "Accessible.GetRole",
+        proxy.inner(),
+        proxy.get_role(),
+    )
+    .await?
+    .to_string();
     let state = read_state(&proxy, control).await?;
     // None 表示正常跳过隐藏分支，Err 才是读取失败；失败会写入 issues，防止误报完整快照。
     // application 是逻辑根，即使它本身没有普通控件的可见状态，也需要继续遍历。
     if state.defunct || (role != "application" && (!state.showing || !state.visible)) {
         return Ok(None);
     }
-    let interfaces =
-        telemetry::node_call(control, "Accessible.GetInterfaces", proxy.get_interfaces()).await?;
+    let interfaces = telemetry::node_call_on(
+        control,
+        "Accessible.GetInterfaces",
+        proxy.inner(),
+        proxy.get_interfaces(),
+    )
+    .await?;
     let bounds = if interfaces.contains(Interface::Component) {
         let bounds = read_screen_bounds(bus, object, control).await?;
         if role != "application" && !bounds.has_area() {
@@ -78,8 +94,9 @@ pub(super) async fn read_node_properties<'a>(
     } else {
         None
     };
-    let (name, name_truncated) =
-        capped(telemetry::node_call(control, "Accessible.Name", proxy.name()).await?);
+    let (name, name_truncated) = capped(
+        telemetry::node_call_on(control, "Accessible.Name", proxy.inner(), proxy.name()).await?,
+    );
     let (text, text_truncated) = if read_body && interfaces.contains(Interface::Text) {
         read_text(bus, object, control).await?
     } else {
@@ -113,7 +130,13 @@ pub(super) async fn read_message_row(
 ) -> Result<Option<UiNode>, zbus::Error> {
     let control = "message_row";
     let proxy = accessible_proxy(bus, object).await?;
-    let role = telemetry::node_call(control, "Accessible.GetRole", proxy.get_role()).await?;
+    let role = telemetry::node_call_on(
+        control,
+        "Accessible.GetRole",
+        proxy.inner(),
+        proxy.get_role(),
+    )
+    .await?;
     if role != Role::ListItem {
         return Ok(None);
     }
@@ -121,13 +144,19 @@ pub(super) async fn read_message_row(
     if state.defunct {
         return Ok(None);
     }
-    let (name, name_truncated) =
-        capped(telemetry::node_call(control, "Accessible.Name", proxy.name()).await?);
+    let (name, name_truncated) = capped(
+        telemetry::node_call_on(control, "Accessible.Name", proxy.inner(), proxy.name()).await?,
+    );
     // 微信通常把文字放在 Name；仅在这里没有文字时探测 Text 接口。
     let (text, text_truncated) = if name.is_empty()
-        && telemetry::node_call(control, "Accessible.GetInterfaces", proxy.get_interfaces())
-            .await?
-            .contains(Interface::Text)
+        && telemetry::node_call_on(
+            control,
+            "Accessible.GetInterfaces",
+            proxy.inner(),
+            proxy.get_interfaces(),
+        )
+        .await?
+        .contains(Interface::Text)
     {
         read_text(bus, object, control).await?
     } else {
@@ -153,14 +182,20 @@ pub(super) async fn read_text(
     control: &'static str,
 ) -> Result<(Option<String>, bool), zbus::Error> {
     let text = text_proxy(bus, object).await?;
-    let count = telemetry::node_call(control, "Text.CharacterCount", text.character_count())
-        .await?
-        .max(0) as usize;
+    let count = telemetry::node_call_on(
+        control,
+        "Text.CharacterCount",
+        text.inner(),
+        text.character_count(),
+    )
+    .await?
+    .max(0) as usize;
     let body = if count > 0 {
         Some(
-            telemetry::node_call(
+            telemetry::node_call_on(
                 control,
                 "Text.GetText",
+                text.inner(),
                 text.get_text(0, count.min(MAX_TEXT_CHARS) as i32),
             )
             .await?,
@@ -194,7 +229,13 @@ pub(super) async fn read_children(
     control: &'static str,
 ) -> Result<Vec<ObjectRefOwned>, zbus::Error> {
     let proxy = accessible_proxy(bus, object).await?;
-    telemetry::node_call(control, "Accessible.GetChildren", proxy.get_children()).await
+    telemetry::node_call_on(
+        control,
+        "Accessible.GetChildren",
+        proxy.inner(),
+        proxy.get_children(),
+    )
+    .await
 }
 
 pub(super) async fn read_name(
@@ -203,7 +244,7 @@ pub(super) async fn read_name(
     control: &'static str,
 ) -> Result<String, zbus::Error> {
     let proxy = accessible_proxy(bus, object).await?;
-    telemetry::node_call(control, "Accessible.Name", proxy.name()).await
+    telemetry::node_call_on(control, "Accessible.Name", proxy.inner(), proxy.name()).await
 }
 
 pub(super) async fn accessible_proxy<'a>(
@@ -225,7 +266,13 @@ pub(super) async fn read_state(
     proxy: &AccessibleProxy<'_>,
     control: &'static str,
 ) -> Result<UiState, zbus::Error> {
-    let states = telemetry::node_call(control, "Accessible.GetState", proxy.get_state()).await?;
+    let states = telemetry::node_call_on(
+        control,
+        "Accessible.GetState",
+        proxy.inner(),
+        proxy.get_state(),
+    )
+    .await?;
     Ok(UiState {
         showing: states.contains(State::Showing),
         visible: states.contains(State::Visible),
@@ -252,9 +299,10 @@ pub(super) async fn read_screen_bounds(
         .cache_properties(CacheProperties::No)
         .build()
         .await?;
-    let (x, y, width, height) = telemetry::node_call(
+    let (x, y, width, height) = telemetry::node_call_on(
         control,
         "Component.GetExtents",
+        component.inner(),
         component.get_extents(CoordType::Screen),
     )
     .await?;

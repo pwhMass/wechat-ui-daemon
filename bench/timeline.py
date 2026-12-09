@@ -13,7 +13,7 @@ EVENT_FIELDS = {
     "queue": ("outcome", "wait_ms"),
     "stage": ("stage", "outcome", "elapsed_ms"),
     "capture_path": ("mode", "reason"),
-    "dbus_call": ("control", "method", "outcome", "counted_node", "elapsed_ms"),
+    "dbus_call": ("control", "method", "outcome", "counted_node", "elapsed_ms", "object_id"),
     "send_click_press": (),
     "editor_delete": ("press_ms", "after_press_ms", "offset", "length", "expected_range"),
     "window_guard_rejected": ("stage", "captured_version", "current_version",

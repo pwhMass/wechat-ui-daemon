@@ -1,0 +1,379 @@
+<!-- SPDX-License-Identifier: MIT -->
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>微信混合场景 D-Bus 时间线</title>
+<section id="wechat-mixed-mx01" lang="zh-CN">
+  <h1>微信读写调用时间线</h1>
+  <div class="viz-controls">
+    <label class="form-label" for="mx01-sample">实测请求</label>
+    <select class="form-select tabular-nums" id="mx01-sample"></select>
+  </div>
+  <p class="readout tabular-nums" data-metrics aria-live="polite"></p>
+  <div class="axis text-small text-muted tabular-nums" aria-hidden="true">
+    <span>服务端相对时间</span><div class="ticks" data-ticks></div><span class="duration">ms</span>
+  </div>
+  <div data-phases aria-label="按时间排列的请求阶段，展开阶段可查看调用"></div>
+  <template data-phase-template>
+    <details class="phase">
+      <summary class="phase-line cursor-interaction">
+        <span class="phase-name"><span data-name></span><small data-count class="text-small text-muted"></small></span>
+        <span class="track" aria-hidden="true"><span class="mark"></span></span>
+        <time class="duration tabular-nums"></time>
+        <span class="slow text-small text-muted" hidden></span>
+      </summary>
+      <div data-detail></div>
+    </details>
+  </template>
+</section>
+<style>
+  body { margin: 20px; font: 14px/1.55 system-ui, sans-serif; }
+  #wechat-mixed-mx01 {
+    --base: var(--font-size-base, 14px);
+    --tone: var(--foreground, CanvasText);
+    --dim: var(--muted-foreground, var(--tone));
+    --track: color-mix(in srgb, var(--tone) 9%, transparent);
+    --separator: var(--border, color-mix(in srgb, var(--tone) 20%, transparent));
+    --gap: calc(var(--base) * .55);
+    --columns: minmax(11rem, 1.15fr) minmax(0, 2.8fr) minmax(5.4rem, .5fr);
+    color: var(--tone);
+    min-inline-size: 0;
+  }
+  #wechat-mixed-mx01 [hidden] { display: none !important; }
+  #wechat-mixed-mx01 h1 { margin: 0 0 calc(var(--base) * .55); }
+  #wechat-mixed-mx01 .readout {
+    display: flex;
+    flex-wrap: wrap;
+    column-gap: calc(var(--base) * 1.3);
+    row-gap: calc(var(--base) * .22);
+    margin-block: calc(var(--base) * .6) var(--base);
+  }
+  #wechat-mixed-mx01 .readout strong { font-weight: 500; }
+  #wechat-mixed-mx01 :is(.axis, .phase-line) {
+    display: grid;
+    grid-template-columns: var(--columns);
+    column-gap: var(--gap);
+    align-items: center;
+  }
+  #wechat-mixed-mx01 .axis { padding-block-end: calc(var(--base) * .3); }
+  #wechat-mixed-mx01 .ticks { display: flex; justify-content: space-between; }
+  #wechat-mixed-mx01 .duration { text-align: right; white-space: nowrap; }
+  #wechat-mixed-mx01 .phase-line { padding-block: calc(var(--base) * .46); }
+  #wechat-mixed-mx01 .phase { border-block-end: 1px solid var(--separator); }
+  #wechat-mixed-mx01 .phase .phase { border-block-end: 0; }
+  #wechat-mixed-mx01 summary { list-style: none; }
+  #wechat-mixed-mx01 summary::-webkit-details-marker { display: none; }
+  #wechat-mixed-mx01 .phase-name::before { content: "▸\a0"; }
+  #wechat-mixed-mx01 details[open] > summary .phase-name::before { content: "▾\a0"; }
+  #wechat-mixed-mx01 .phase-name small { margin-inline-start: calc(var(--base) * .3); white-space: nowrap; }
+  #wechat-mixed-mx01 .nested > summary .phase-name { padding-inline-start: calc(var(--base) * 1.05); }
+  #wechat-mixed-mx01 .phase-name { overflow-wrap: anywhere; }
+  #wechat-mixed-mx01 .slow { grid-column: 1 / -1; padding: calc(var(--base) * .2) 0 0 calc(var(--base) * 2); }
+  #wechat-mixed-mx01 .track { position: relative; block-size: calc(var(--base) * .57); background: var(--track); }
+  #wechat-mixed-mx01 .mark { position: absolute; inset-block: 0; min-inline-size: 1px; background: var(--viz-series-1, Highlight); }
+  #wechat-mixed-mx01 .queue .mark { background: var(--dim); }
+  #wechat-mixed-mx01 .x11 .mark { background: var(--viz-series-2, var(--orange, Highlight)); }
+  #wechat-mixed-mx01 .read .mark { background: var(--viz-series-3, var(--green, Highlight)); }
+  #wechat-mixed-mx01 .call-list { padding-block: calc(var(--base) * .25) calc(var(--base) * .65); }
+  #wechat-mixed-mx01 :is(.call-row, .call-head) {
+    display: grid;
+    grid-template-columns: 4ch minmax(11rem, 1.05fr) minmax(0, 1fr) max-content;
+    grid-template-areas: "index method purpose duration";
+    gap: calc(var(--base) * .15) var(--gap);
+    align-items: baseline;
+    padding-block: calc(var(--base) * .27);
+  }
+  #wechat-mixed-mx01 .call-head { border-block-end: 1px solid var(--separator); }
+  #wechat-mixed-mx01 .call-index { grid-area: index; }
+  #wechat-mixed-mx01 .call-method { grid-area: method; overflow-wrap: anywhere; }
+  #wechat-mixed-mx01 .call-purpose { grid-area: purpose; overflow-wrap: anywhere; }
+  #wechat-mixed-mx01 .call-duration { grid-area: duration; text-align: right; white-space: nowrap; }
+  #wechat-mixed-mx01 .call-note { margin-block: calc(var(--base) * .32); margin-inline-start: calc(var(--base) * 1.2); }
+  @media (max-width: 560px) {
+    #wechat-mixed-mx01 { --columns: minmax(6.65rem,.94fr) minmax(0,1fr) minmax(4.4rem,auto); }
+    #wechat-mixed-mx01 .phase-name small { display: none; }
+    #wechat-mixed-mx01 .ticks span:nth-child(even) { display: none; }
+    #wechat-mixed-mx01 .slow { padding-inline-start: calc(var(--base) * 1.05); }
+    #wechat-mixed-mx01 :is(.call-row, .call-head) {
+      grid-template-columns: 4ch minmax(0,1fr) max-content;
+      grid-template-areas: "index method duration" ". purpose purpose";
+    }
+    #wechat-mixed-mx01 .call-head .call-purpose { display: none; }
+  }
+</style>
+<script type="application/json" id="wechat-mixed-mx01-data">[]</script>
+<script>
+(() => {
+  const root = document.getElementById("wechat-mixed-mx01");
+  const samples = JSON.parse(document.getElementById("wechat-mixed-mx01-data").textContent);
+  if (!samples.length) return;
+  const select = root.querySelector("select");
+  const metrics = root.querySelector("[data-metrics]");
+  const ticks = root.querySelector("[data-ticks]");
+  const phases = root.querySelector("[data-phases]");
+  const template = root.querySelector("template");
+  const ms = value => value.toFixed(2) + " ms";
+  const labelByControl = {
+    application_root:"应用根", application_owner:"进程归属", window:"主窗口", sidebar:"会话列表",
+    sidebar_row:"会话行", messages:"消息列表", message_row:"消息行", editor:"输入框",
+    chat_title:"会话标题", anchor_parent:"控件父级", send_button:"发送按钮",
+    send_button_parent:"按钮父级", layout_ancestor:"布局祖先", accessibility_bus:"无障碍总线",
+    registry:"注册服务", discovery_node:"发现节点", window_candidate:"窗口候选",
+  };
+  const stageLabels = {
+    refresh_draft_target:"定位草稿控件", set_text_once:"写入草稿",
+    x11_connect_validate:"按进程、标题和坐标匹配窗口",
+    check_send_editor_empty:"回读输入框", send_editor_character_count:"读取字符数",
+    send_editor_name:"核对回读会话名", send_delete_event:"等待删除事件",
+    check_key_nodes:"复核消息缓存", refresh_conversation:"局部读取",
+    walk_nodes:"遍历控件树", session_connect:"连接会话总线",
+    a11y_discovery_connect:"连接无障碍总线", registry_lookup:"发现应用根",
+    find_process:"定位绑定进程", parse_messages:"整理可见消息", poll_sleep:"等待界面更新",
+  };
+  const captures = {
+    full_capture:"全树采集", control_capture:"控件扫描", navigation:"导航局部刷新",
+    regional_capture:"消息局部刷新", checked_cache:"消息缓存检查", send_control_region:"发送控件复核",
+  };
+  const captureReasons = {
+    first_discovery:"首次发现", cache_empty:"消息缓存失效", navigate:"切换会话",
+    reuse_draft_window:"复用草稿阶段的窗口检查", recheck_window:"重新核对窗口",
+    key_nodes:"核对关键节点",
+  };
+  const groups = [
+    ["trace_switch","跨会话混合 · 逐次计时"],
+    ["trace_same","同会话混合 · 逐次计时"],
+    ["baseline","顺序发送 · 阶段计时"],
+    ["mixed_same","同会话混合 · 阶段计时"],
+    ["mixed_switch","跨会话混合 · 阶段计时"],
+    ["navigate","切会话读取 · 阶段计时"],
+    ["cold","冷启动读取 · 阶段计时"],
+  ];
+  const operationLabels = {
+    send:"发送", current:"读当前会话", read_team:"切到微信团队并读取", read_file:"切到文件传输助手并读取",
+  };
+
+  function element(tag, value, className) {
+    const node = document.createElement(tag);
+    if (value) node.textContent = value;
+    if (className) node.className = className;
+    return node;
+  }
+  const start = event => event.start_ms ?? event.at_ms;
+  const end = event => event.end_ms ?? event.at_ms;
+  const span = (name, kind, from, to, children = []) => ({name, kind, from, to, children, items:[]});
+  const stageSpan = (name, kind, event, children) => span(name, kind, start(event), end(event), children);
+  const contains = (phase, event) => start(event) >= phase.from - .00001 && end(event) <= phase.to + .00001;
+  const covers = (phase, event) => start(event) >= (phase.callsFrom ?? phase.from) - .00001 &&
+    end(event) <= (phase.callsTo ?? phase.to) + .00001;
+
+  function partition(sample) {
+    const events = sample.events;
+    const stage = name => events.filter(event => event.event === "stage" && event.stage === name);
+    const nav = stage("open_target");
+    const main = [];
+    const queue = events.find(event => event.event === "queue" && event.outcome === "started");
+    if (queue) main.push(stageSpan("等待队列", "queue", queue));
+    for (const draft of stage("prepare_draft")) {
+      const switchStep = nav.find(event => start(event) >= start(draft) && end(event) <= end(draft));
+      if (switchStep) {
+        main.push(span("切换前定位", "ui", start(draft), start(switchStep)));
+        main.push(span("准备草稿", "ui", end(switchStep), end(draft)));
+      } else main.push(stageSpan("准备草稿", "ui", draft));
+    }
+    for (const step of nav) {
+      const parent = stageSpan(sample.operation === "send" ? "切回文件传输助手" : "切换会话", "navigation", step);
+      let focused = false;
+      let clicked = false;
+      for (const event of events) {
+        if (event.event !== "stage" || !contains(parent, event)) continue;
+        if (event.stage === "navigation_focus") {
+          focused = true;
+          parent.children.push(stageSpan("聚焦导航窗口", "x11", event));
+        } else if (event.stage === "navigation_click") {
+          clicked = true;
+          parent.children.push(stageSpan("点击会话行", "x11", event));
+        } else if (event.stage === "refresh_conversation") {
+          const refresh = stageSpan(
+            clicked ? "切换后局部刷新" : focused ? "聚焦后复核会话行" : "定位会话行",
+            "read", event);
+          const capture = stage("capture").find(e => start(e) <= refresh.from && end(e) >= refresh.to);
+          if (capture) {
+            refresh.callsFrom = start(capture);
+            refresh.callsTo = refresh.to;
+          }
+          parent.children.push(refresh);
+        } else if (event.stage === "walk_nodes") {
+          parent.children.push(stageSpan("遍历控件树", "read", event));
+        }
+      }
+      main.push(parent);
+    }
+    for (const [name, label, kind] of [
+      ["x11_focus","聚焦发送窗口","x11"], ["send_control_snapshot","复核发送控件","ui"],
+      ["x11_click","点击发送","x11"], ["read_observation","读取当前会话","read"],
+      ["parse_messages","整理可见消息","read"],
+    ]) {
+      for (const event of stage(name)) main.push(stageSpan(label, kind, event));
+    }
+    const confirmation = [...stage("send_delete_event"), ...stage("check_send_editor_empty")];
+    if (confirmation.length) main.push(span("确认发送", "ui",
+      Math.min(...confirmation.map(start)), Math.max(...confirmation.map(end))));
+    for (const event of stage("capture")) {
+      if (!main.some(parent => contains(parent, event))) {
+        const parent = stageSpan(sample.operation === "status" ? "采集登录状态" : "采集完整快照", "read", event);
+        parent.children = stage("walk_nodes").filter(child => contains(parent, child))
+          .map(child => stageSpan("遍历控件树", "read", child));
+        main.push(parent);
+      }
+    }
+    main.sort((a,b) => a.from-b.from);
+
+    const process = e => e.event === "dbus_call" || e.event === "capture_path" || e.event === "editor_delete" ||
+      e.event === "send_click_press" || (e.event === "stage" && Object.hasOwn(stageLabels, e.stage));
+    const ungrouped = [];
+    for (const event of events.filter(process)) {
+      const phase = main.find(row => contains(row, event));
+      if (!phase) {
+        ungrouped.push(event);
+        continue;
+      }
+      const group = phase.children.find(row => covers(row, event)) || phase;
+      if (event.event === "stage" && start(event) === group.from && end(event) === group.to) continue;
+      group.items.push(event);
+    }
+    if (ungrouped.length) {
+      // 某些队列操作在命名阶段外还有少量方法调用，仍保留它们的实测时点。
+      const rest = span("阶段间调用", "ui", start(ungrouped[0]), Math.max(...ungrouped.map(end)));
+      rest.items = ungrouped;
+      main.push(rest);
+      main.sort((a,b) => a.from-b.from);
+    }
+    return main;
+  }
+
+  function callPurpose(event) {
+    const method = event.method.split(".").at(-1);
+    if (method === "GetChildren") return ({
+      application_root:"核对直接窗口引用", sidebar:"读取会话行引用及顺序",
+      messages:"读取当前消息行引用及顺序", anchor_parent:"确认关键控件仍挂在父容器",
+      send_button_parent:"确认发送按钮仍属于该父容器",
+    })[event.control] || "读取直接子节点引用";
+    if (method === "Name") return ({
+      editor:"核对当前会话名", chat_title:"读取当前聊天标题", sidebar_row:"读取会话标题和预览",
+      message_row:"读取可见消息文字", send_button:"核对发送按钮名称",
+    })[event.control] || "读取控件名称";
+    return ({
+      GetRole:"核对控件类型", GetState:"核对可见、启用等状态", GetInterfaces:"确认支持的接口",
+      GetExtents:"读取屏幕位置和尺寸", CharacterCount:"读取输入框或文本控件的 UTF-16 长度",
+      GetText:"回读完整文字", SetTextContents:"写入本次待发送的草稿",
+      GetConnectionUnixProcessID:"核对无障碍对象的所属进程", GetAddress:"取得无障碍总线地址",
+    })[method] || "";
+  }
+  function detailsFor(items, sample) {
+    const box = element("div", "", "call-list");
+    const calls = items.filter(event => event.event === "dbus_call");
+    for (const event of items) {
+      if (event.event === "capture_path") {
+        box.append(element("p", (captures[event.mode] || event.mode) + " · " +
+          (captureReasons[event.reason] || event.reason), "call-note text-small text-muted"));
+      } else if (event.event === "editor_delete") {
+        const elapsed = ms(event.after_press_ms);
+        box.append(element("p", "收到删除事件 · 按下后 " + elapsed, "call-note tabular-nums"));
+      } else if (event.event === "stage") {
+        box.append(element("p", stageLabels[event.stage] + " " + ms(event.elapsed_ms),
+          "call-note text-small tabular-nums"));
+      } else if (event.event === "dbus_call") {
+        const line = element("div", "", "call-row");
+        const method = element("span", (labelByControl[event.control] || event.control) + " ", "call-method");
+        method.append(element("code", event.method.split(".").at(-1)));
+        line.append(element("span", "#" + sample.callIds.get(event), "call-index text-small text-muted tabular-nums"),
+          method, element("span", callPurpose(event), "call-purpose text-small"),
+          element("time", ms(event.elapsed_ms), "call-duration tabular-nums"));
+        box.append(line);
+      }
+    }
+    if (!items.length) box.append(element("p", "该阶段仅记录阶段耗时", "call-note text-small text-muted"));
+    return box;
+  }
+  function phaseElement(phase, sample, width, nested = false) {
+    const view = template.content.cloneNode(true);
+    const row = view.querySelector("details");
+    row.classList.add(phase.kind);
+    if (nested) row.classList.add("nested");
+    row.open = !nested && phase.kind === "navigation";
+    row.dataset.phase = phase.name;
+    const name = row.querySelector("[data-name]");
+    name.textContent = phase.name;
+    const calls = phase.items.concat(phase.children.flatMap(p => p.items))
+      .filter(event => event.event === "dbus_call");
+    row.querySelector("[data-count]").textContent = calls.length ? calls.length + " 次" : "";
+    const mark = row.querySelector(".mark");
+    mark.style.left = phase.from / width * 100 + "%";
+    mark.style.width = Math.max(0, phase.to-phase.from) / width * 100 + "%";
+    row.querySelector("time").textContent = ms(phase.to-phase.from);
+    if (phase.name === "切换后局部刷新" && calls.length) {
+      const slow = row.querySelector(".slow");
+      const slowest = calls.toSorted((a,b) => b.elapsed_ms-a.elapsed_ms).slice(0,2);
+      slow.textContent = slowest.map(e =>
+        (labelByControl[e.control] || e.control) + " " + e.method.split(".").at(-1) + " " + ms(e.elapsed_ms)).join("　·　");
+      slow.hidden = false;
+    }
+    const detail = row.querySelector("[data-detail]");
+    if (phase.children.length) {
+      detail.append(...phase.children.map(part => phaseElement(part, sample, width, true)));
+      if (phase.items.length) detail.append(detailsFor(phase.items, sample));
+    } else {
+      detail.append(phase.kind === "queue"
+        ? element("p", "入队 → 串行 worker 取件", "call-note text-small text-muted")
+        : detailsFor(phase.items, sample));
+    }
+    return view;
+  }
+
+  for (const [id, name] of groups) {
+    const group = document.createElement("optgroup");
+    group.label = name;
+    for (const sample of samples.filter(row => row.case === id)) {
+      const option = element("option", name.split(" · ")[0] + " · " +
+        operationLabels[sample.operation] + " · " + sample.id);
+      option.value = sample.id;
+      group.append(option);
+    }
+    select.append(group);
+  }
+  function render() {
+    const sample = samples.find(row => row.id === select.value);
+    sample.callIds = new Map(sample.events.filter(e => e.event === "dbus_call")
+      .map((e,i) => [e,String(i+1).padStart(2,"0")]));
+    metrics.replaceChildren(...[
+      ["HTTP RTT", ms(sample.rtt)], ["服务端", ms(sample.http)],
+      ["D-Bus", sample.calls + " 次"], ["全树采集", String(sample.full)],
+    ].map(([label,value]) => {
+      const cell = element("span", label + " ");
+      cell.append(element("strong", value));
+      return cell;
+    }));
+    const parts = partition(sample);
+    const longest = Math.max(sample.http, ...parts.map(phase => phase.to));
+    const width = [20,40,60,100,160,200,300,400,500,600,800]
+      .find(limit => limit >= longest) ?? Math.ceil(longest/100)*100;
+    ticks.replaceChildren(...Array.from({length:5}, (_,i) => element("span", String(i*width/4))));
+    phases.replaceChildren(...parts.map(phase => phaseElement(phase, sample, width)));
+  }
+  function restore(state) {
+    const id = state?.modelContent?.request;
+    if (samples.some(row => row.id === id)) select.value = id;
+  }
+  select.value = "s10";
+  restore(window.openai?.widgetState);
+  select.addEventListener("change", () => {
+    render();
+    window.openai?.setWidgetState?.({modelContent:{request:select.value}})?.catch(() => {});
+  });
+  window.addEventListener("openai:set_globals", e => {
+    restore(e.detail?.globals?.widgetState);
+    render();
+  });
+  render();
+})();
+</script>

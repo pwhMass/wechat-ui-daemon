@@ -69,7 +69,13 @@ async fn read(bus: &Connection, object: &ObjectRefOwned, kind: Kind) -> Result<C
     // 应用根只比较窗口引用，不递归展开或探测所有隐藏子项。
     if matches!(kind, Kind::Application) {
         return Ok(Check::Application(
-            telemetry::node_call(control, "Accessible.GetChildren", proxy.get_children()).await?,
+            telemetry::node_call_on(
+                control,
+                "Accessible.GetChildren",
+                proxy.inner(),
+                proxy.get_children(),
+            )
+            .await?,
         ));
     }
     let state = object::read_state(&proxy, control).await?;
@@ -77,7 +83,8 @@ async fn read(bus: &Connection, object: &ObjectRefOwned, kind: Kind) -> Result<C
     if matches!(kind, Kind::Editor) {
         return Ok(Check::Editor {
             visible,
-            name: telemetry::node_call(control, "Accessible.Name", proxy.name()).await?,
+            name: telemetry::node_call_on(control, "Accessible.Name", proxy.inner(), proxy.name())
+                .await?,
         });
     }
     let bounds = object::read_screen_bounds(bus, object, control).await?;
@@ -86,8 +93,13 @@ async fn read(bus: &Connection, object: &ObjectRefOwned, kind: Kind) -> Result<C
         Kind::Messages => Check::Messages {
             visible,
             bounds,
-            children: telemetry::node_call(control, "Accessible.GetChildren", proxy.get_children())
-                .await?,
+            children: telemetry::node_call_on(
+                control,
+                "Accessible.GetChildren",
+                proxy.inner(),
+                proxy.get_children(),
+            )
+            .await?,
         },
         Kind::Application | Kind::Editor => unreachable!(),
     })

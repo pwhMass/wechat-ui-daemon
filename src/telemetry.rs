@@ -288,13 +288,13 @@ pub(crate) fn measure_sync<T>(
     result
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(test)]
 pub(crate) async fn node_call<T, E>(
     control: &'static str,
     method: &'static str,
     future: impl Future<Output = Result<T, E>>,
 ) -> Result<T, E> {
-    measure_dbus(control, method, true, future).await
+    measure_dbus(control, method, true, None, future).await
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -303,7 +303,28 @@ pub(crate) async fn bus_call<T, E>(
     method: &'static str,
     future: impl Future<Output = Result<T, E>>,
 ) -> Result<T, E> {
-    measure_dbus(control, method, false, future).await
+    measure_dbus(control, method, false, None, future).await
+}
+
+/// 仅对详细日志计算对象指纹；destination/path 已在代理内，不产生任何 D-Bus 查询。
+#[cfg(target_os = "linux")]
+pub(crate) async fn node_call_on<T, E>(
+    control: &'static str,
+    method: &'static str,
+    proxy: &atspi::zbus::Proxy<'_>,
+    future: impl Future<Output = Result<T, E>>,
+) -> Result<T, E> {
+    let object_id =
+        tracing::enabled!(target: "wechat_ui_daemon::telemetry::dbus", tracing::Level::TRACE).then(
+            || {
+                use std::hash::{Hash, Hasher};
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                proxy.destination().as_str().hash(&mut hasher);
+                proxy.path().as_str().hash(&mut hasher);
+                hasher.finish()
+            },
+        );
+    measure_dbus(control, method, true, object_id, future).await
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -312,6 +333,7 @@ struct DbusSpan<'a> {
     control: &'static str,
     method: &'static str,
     counted_node: bool,
+    object_id: Option<u64>,
     started: Instant,
     finished: Option<(Instant, bool)>,
 }
@@ -328,6 +350,7 @@ impl Drop for DbusSpan<'_> {
             request_id=%c.request_id, run_id=%c.run_id, case_id=%c.case_id,
             client_request_id=%c.client_request_id, control=self.control, method=self.method,
             counted_node=self.counted_node, outcome, start_ms=c.offset(self.started), end_ms=c.offset(finished),
+            object_id=self.object_id.map(|id| format!("{id:016x}")).as_deref().unwrap_or(""),
             elapsed_ms=finished.duration_since(self.started).as_secs_f64()*1000.0);
     }
 }
@@ -337,6 +360,7 @@ async fn measure_dbus<T, E>(
     control: &'static str,
     method: &'static str,
     counted_node: bool,
+    object_id: Option<u64>,
     future: impl Future<Output = Result<T, E>>,
 ) -> Result<T, E> {
     let context = Context::current();
@@ -351,6 +375,7 @@ async fn measure_dbus<T, E>(
         control,
         method,
         counted_node,
+        object_id,
         started,
         finished: None,
     });

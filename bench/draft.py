@@ -16,7 +16,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from gi.repository import Gio, GLib
+from atspi_editor import EditorProbe
 
 
 def loopback(value):
@@ -62,45 +62,13 @@ def main(args):
     before = original('/v1/messages/current?limit=100')
     assert before['chat'] == '文件传输助手'
     pid = original('/v1/runtime')['wechat_pid']
-    assert Path(f'/proc/{pid}').stat().st_uid == os.getuid(), 'run as the WeChat user'
-    starttime = Path(f'/proc/{pid}/stat').read_text().rsplit(') ', 1)[1].split()[19]
-    env = dict(v.split(b'=', 1) for v in Path(f'/proc/{pid}/environ').read_bytes().split(b'\0') if b'=' in v)
-    flags = Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION
-    def connect(address): return Gio.DBusConnection.new_for_address_sync(address, flags, None, None)
-    def call(bus, dest, path, interface, method, value=None):
-        return bus.call_sync(dest, path, interface, method, value, None, Gio.DBusCallFlags.NONE, 3000, None).unpack()
-    def prop(bus, dest, path, interface, key):
-        return call(bus, dest, path, 'org.freedesktop.DBus.Properties', 'Get', GLib.Variant('(ss)', (interface, key)))[0]
-    session = connect(env[b'DBUS_SESSION_BUS_ADDRESS'].decode())
-    bus = connect(call(session, 'org.a11y.Bus', '/org/a11y/bus', 'org.a11y.Bus', 'GetAddress')[0])
-    ai = 'org.a11y.atspi.Accessible'; ti = 'org.a11y.atspi.Text'; ei = 'org.a11y.atspi.EditableText'
-    roots = []
-    for dest, path in call(bus, 'org.a11y.atspi.Registry', '/org/a11y/atspi/accessible/root', ai, 'GetChildren')[0]:
-        owner = call(bus, 'org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus', 'GetConnectionUnixProcessID', GLib.Variant('(s)', (dest,)))[0]
-        if owner == pid: roots.append((dest, path))
-    assert len(roots) == 1
-    stack = roots[:]; seen = set(); editors = []
-    while stack:
-        dest, path = stack.pop()
-        if (dest, path) in seen or path.endswith('/null'): continue
-        seen.add((dest, path)); assert len(seen) <= 1500
-        if (call(bus, dest, path, ai, 'GetRoleName')[0] == 'text'
-            and prop(bus, dest, path, ai, 'Name') == '文件传输助手'
-            and ei in call(bus, dest, path, ai, 'GetInterfaces')[0]): editors.append((dest, path))
-        stack.extend(call(bus, dest, path, ai, 'GetChildren')[0])
-    assert len(editors) == 1
-    dest, path = editors[0]
-    def read_editor():
-        assert Path(f'/proc/{pid}/stat').read_text().rsplit(') ', 1)[1].split()[19] == starttime
-        assert prop(bus, dest, path, ai, 'Name') == '文件传输助手', 'chat changed; no cleanup'
-        count = prop(bus, dest, path, ti, 'CharacterCount'); assert 0 <= count <= 4096
-        return call(bus, dest, path, ti, 'GetText', GLib.Variant('(ii)', (0, count)))[0] if count else ''
+    editor = EditorProbe(pid)
+    read_editor = editor.read
     def cleanup():
         current = read_editor()
         if current:
             assert current in allowed, 'unrecognized text preserved; cleanup skipped'
-            accepted = call(bus, dest, path, ei, 'SetTextContents', GLib.Variant('(s)', ('',)))[0]
-            assert accepted and read_editor() == '', 'owned draft cleanup failed'
+            editor.clear_exact(current)
     def draft(text, case):
         with lock: allowed.add(text)
         return api('/v1/messages/draft', {'target': {'kind': 'file_transfer'}, 'text': text}, case, len(text))
