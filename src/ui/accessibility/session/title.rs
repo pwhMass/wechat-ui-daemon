@@ -22,7 +22,8 @@ pub(super) async fn refresh(
         captured.snapshot.nodes[title].name_truncated = false;
         return Ok(());
     }
-    telemetry::measure("repair_chat_title", async {
+    // Keep the uncommon subtree walker out of every caller's inline future.
+    Box::pin(telemetry::measure("repair_chat_title", async {
         let mut ancestor = captured.snapshot.nodes[title].parent;
         for _ in 0..4 {
             let Some(id) = ancestor else { break };
@@ -71,7 +72,7 @@ pub(super) async fn refresh(
             }
         }
         Err(ReadError::IncompleteSnapshot)
-    })
+    }))
     .await
 }
 

@@ -260,7 +260,9 @@ impl Session {
                 "navigation"
             };
             telemetry::Context::current().capture_path(mode, reason);
-            match conversation_access::refresh(seed, scope, limit).await {
+            // A bounded region refresh still nests several D-Bus futures; avoid multiplying
+            // their inline size across navigation, reads and send preparation.
+            match Box::pin(conversation_access::refresh(seed, scope, limit)).await {
                 Ok(captured)
                     if c.invalidation.healthy()
                         && wechat::current_conversation(&captured.snapshot).is_ok() =>
