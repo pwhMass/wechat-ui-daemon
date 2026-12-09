@@ -63,7 +63,7 @@ export default function () {
   const ok = r.status === 200 && (kind === 'health'
     ? body.status === 'ok'
     : kind === 'login_status' ? body.state === 'logged_in'
-      : ['文件传输助手', 'File Transfer'].includes(body.chat) && body.scope === 'visible'
+      : ['文件传输助手', 'File Transfer'].includes(body.chat) && body.scope === 'loaded'
         && Array.isArray(body.items) && body.items.every(i => !i.text_truncated));
   const rawId = r.headers['X-Request-Id'];
   const requestId = Array.isArray(rawId) ? rawId[0] : (rawId || '');

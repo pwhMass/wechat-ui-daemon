@@ -16,7 +16,7 @@ class DriverTest(unittest.TestCase):
         for name, kind, status, body, outcome, expected_exit in [
             ('health', 'health', 200, {'status': 'ok'}, 'success', 0),
             ('unknown', 'login_status', 200, {'state': 'unknown'}, 'unexpected', 99),
-            ('wrong-target', 'current', 200, {'chat': 'synthetic wrong target', 'scope': 'visible', 'items': []}, 'unexpected', 99),
+            ('wrong-target', 'current', 200, {'chat': 'synthetic wrong target', 'scope': 'loaded', 'items': []}, 'unexpected', 99),
             ('busy', 'current', 429, {'error': {'code': 'ui_busy'}}, 'busy', 0),
         ]:
             with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:

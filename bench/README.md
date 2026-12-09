@@ -47,13 +47,23 @@ RUN_ID=pilot CASE=current MODE=steady CONCURRENCY=4 DURATION=20s \
 | RUN_ID / CASE_ID | 受限关联 ID；默认 manual / 根据场景生成 |
 | SUMMARY_PATH | 可选本地 k6 汇总 JSON 文件；原始客户端结果通过 console-output 保存 |
 
-测试前应已登录并打开文件传输助手；脚本不会自行登录，也不会自动修复前置状态。current / read_same 必须返回中文或英文文件传输助手、visible scope 和未截断项。429 单列为 busy；其他错误、login unknown、错误会话及缺失 request ID 会使阈值失败。脚本不自动重试失败请求。
+测试前应已登录并打开文件传输助手；脚本不会自行登录，也不会自动修复前置状态。current / read_same 必须返回中文或英文文件传输助手、`scope: "loaded"` 和未截断项。429 单列为 busy；其他错误、login unknown、错误会话及缺失 request ID 会使阈值失败。脚本不自动重试失败请求。
 
 ## 运行有限初测与汇总
 
 `run.py` 用 Python 标准库组织场景与资源采样，负载仍由 k6 产生。它只适用于已登录的中文客户端，先读取文件传输助手和预热，再依次执行 health、current / read_same 的 C=1/4/16、16 请求突发以及 1 request/s 到达率组，各组结束验证状态。默认每个稳态组 20 秒、1 轮；初测样本不足以证明尾延迟或长期稳定性。
 
-`--suite current` 仅运行 current 的 C=1/4/16，适合与强制完整采集模式配对；默认 `--suite pilot` 保持上述完整初测。每请求结果保存 observation 模式、索引年龄和监听健康信息，汇总另列完整采集及关键节点检查次数（沿用 region_refresh_count / region_node_reads 计数，后者正常每次增加 4）。当前快路径 observation.mode 为 checked_cache，正文采集时间会保留，不表示每次重读正文。
+`--suite current` 仅运行 current 的 C=1/4/16，适合与强制完整采集模式配对；默认 `--suite pilot` 保持上述完整初测。每请求结果保存 observation 模式、索引年龄和监听健康信息。快路径的 `observation.mode` 为 `checked_cache`，保留上次正文的采集时间。
+
+## 请求时间线
+
+常规压测使用 `wechat_ui_daemon::telemetry=debug`。画逐调用时间线时另开 `wechat_ui_daemon::telemetry::dbus=trace`，详细日志会增加记录开销。两种模式都记录 `capture_path`（缓存检查、局部刷新、控件扫描或全树扫描及触发原因）和发送确认阶段。 `editor_delete` 记录原输入框事件相对于 XTEST 按下提交的时间，覆盖等待超时后仍在回读的窗口。记录也会在请求结束时停止。
+
+```bash
+python3 bench/timeline.py server-events.jsonl --client-log client.jsonl --run-id RUN_ID > timeline.json
+```
+
+`--request-id` 可重复使用以筛选单条或多条请求。`start_ms`、`end_ms` 和瞬时事件的 `at_ms` 都相对于同一条请求的单调时钟起点。转换会保留重复的聚焦、点击和采集。逐调用日志只记录固定的控件用途、方法及结果；`dbus_call_count` 还包含进程归属查询、写前空框检查和写入等调用，`node_dbus_call_count` 保留原统计口径。
 
 ```bash
 python3 bench/run.py --k6 /absolute/path/k6 \

@@ -9,15 +9,16 @@ from pathlib import Path
 
 
 def records(path):
-    for line in path.read_text().splitlines():
-        # --console-output may retain a logger prefix depending on the k6 version.
-        start = line.find('{')
-        if start < 0:
-            continue
-        try:
-            yield json.loads(line[start:])
-        except json.JSONDecodeError:
-            continue
+    with path.open() as lines:
+        for line in lines:
+            # --console-output may retain a logger prefix depending on the k6 version.
+            start = line.find('{')
+            if start < 0:
+                continue
+            try:
+                yield json.loads(line[start:])
+            except json.JSONDecodeError:
+                continue
 
 
 def distribution(values):
@@ -73,12 +74,19 @@ def summarize(root):
             'admitted_without_completion': len(admitted_ids-done_ids),
             'missing_server_http': sum(not any(e.get('event') == 'http_complete' for e in by_id[c.get('request_id','')]) for c in clients),
             'capture_count': sum(e['capture_count'] for e in complete),
+            'capture_path_counts': dict(Counter(e['mode'] for e in events if e.get('event') == 'capture_path')),
+            'capture_path_reason_counts': dict(Counter(
+                f"{e['mode']}:{e['reason']}" for e in events if e.get('event') == 'capture_path')),
             'region_refresh_count': sum(e.get('region_refresh_count',0) for e in complete),
             'region_node_reads': sum(e.get('region_node_reads',0) for e in complete),
             'observation_modes': dict(Counter(c.get('observation_mode') for c in clients if c.get('observation_mode'))),
             'node_dbus_calls': sum(e['node_dbus_call_count'] for e in complete),
             'node_dbus_errors': sum(e['node_dbus_error_count'] for e in complete),
             'node_dbus_ms': distribution([e['node_dbus_ms'] for e in complete]),
+            'dbus_calls': sum(e.get('dbus_call_count', e['node_dbus_call_count']) for e in complete),
+            'editor_delete_after_press_ms': distribution([
+                e['after_press_ms'] for e in events
+                if e.get('event') == 'editor_delete' and e.get('expected_range')]),
             'write_attempts': sum(e['draft_write_attempted'] or e['send_click_attempted'] for e in complete)}
         # Native totals also reveal interrupted/unlogged iterations and generator drops.
         native = json.loads((root/case['summary_file']).read_text())['metrics']
