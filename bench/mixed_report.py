@@ -61,7 +61,7 @@ def write_html(template, destination, clients, server, summary):
     html = re.sub(r'(<script type="application/json" id="wechat-mixed-mx01-data">).*?(</script>)',
                   lambda m: m[1] + json.dumps(samples, ensure_ascii=False).replace("</", "<\\/") + m[2], html, flags=re.S)
     groups = list(dict.fromkeys(r["group"] for r in clients))
-    labels = {"baseline":"读与同目标读取", "alternating":"文字图片文件交替", "draft-conflict":"草稿与冲突拒绝", "after-cleanup":"草稿清理后读取", "navigation":"切换好友群聊", "idle-write":"空闲后图片发送", "concurrent":"并发跨会话读写", "restore":"返回文件传输助手", "burst":"16 路读取突发", "idle-read":"消息缓存期限后读取", "status-snapshot":"登录状态与快照交错", "invalid":"参数拒绝"}
+    labels = {"regions":"区域优化验证", "baseline":"读与同目标读取", "alternating":"文字图片文件交替", "draft-conflict":"草稿与冲突拒绝", "after-cleanup":"草稿清理后读取", "navigation":"切换好友群聊", "idle-write":"空闲后图片发送", "concurrent":"并发跨会话读写", "restore":"返回文件传输助手", "burst":"16 路读取突发", "idle-read":"消息缓存期限后读取", "status-snapshot":"登录状态与快照交错", "invalid":"参数拒绝"}
     html = re.sub(r'const groups = \[.*?\];', 'const groups = '+json.dumps([[g,labels.get(g,g)] for g in groups], ensure_ascii=False)+';', html, flags=re.S)
     extra = {"image_prepare":"准备图片", "image_clipboard_transfer":"等待图片消费", "image_insert_event":"等待图片插入事件", "image_send_controls":"复核图片发送控件", "file_upload":"上传暂存文件", "file_prepare":"准备文件", "file_clipboard_transfer":"等待 URI 消费", "file_insert_event":"等待文件插入事件", "file_send_controls":"复核文件发送控件"}
     html = html.replace('const stageLabels = {', 'const stageLabels = {'+','.join(json.dumps(k)+':'+json.dumps(v,ensure_ascii=False) for k,v in extra.items())+',')

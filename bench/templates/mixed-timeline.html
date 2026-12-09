@@ -116,12 +116,13 @@
   const labelByControl = {
     application_root:"应用根", application_owner:"进程归属", window:"主窗口", sidebar:"会话列表",
     sidebar_row:"会话行", messages:"消息列表", message_row:"消息行", editor:"输入框",
-    chat_title:"会话标题", anchor_parent:"控件父级", send_button:"发送按钮",
+    chat_title:"会话标题", title_parent:"标题区域父级", title_candidate:"标题区域候选",
+    status_sidebar:"状态检查会话列表", status_search:"状态检查搜索框", anchor_parent:"控件父级", send_button:"发送按钮",
     send_button_parent:"按钮父级", layout_ancestor:"布局祖先", accessibility_bus:"无障碍总线",
     registry:"注册服务", discovery_node:"发现节点", window_candidate:"窗口候选",
   };
   const stageLabels = {
-    refresh_draft_target:"定位草稿控件", set_text_once:"写入草稿",
+    repair_chat_title:"修复聊天标题区域", refresh_draft_target:"定位草稿控件", set_text_once:"写入草稿",
     x11_connect_validate:"按进程、标题和坐标匹配窗口",
     check_send_editor_empty:"回读输入框", send_editor_character_count:"读取字符数",
     send_editor_name:"核对回读会话名", send_delete_event:"等待删除事件",
@@ -131,13 +132,14 @@
     find_process:"定位绑定进程", parse_messages:"整理可见消息", poll_sleep:"等待界面更新",
   };
   const captures = {
-    full_capture:"全树采集", control_capture:"控件扫描", navigation:"导航局部刷新",
+    status_keys:"主界面关键控件检查", full_capture:"全树采集", control_capture:"控件扫描", navigation:"导航局部刷新",
     regional_capture:"消息局部刷新", checked_cache:"消息缓存检查", send_control_region:"发送控件复核",
   };
   const captureReasons = {
     first_discovery:"首次发现", cache_empty:"消息缓存失效", navigate:"切换会话",
     reuse_draft_window:"复用草稿阶段的窗口检查", recheck_window:"重新核对窗口",
-    key_nodes:"核对关键节点",
+    key_nodes:"核对关键节点", main_window:"核对主界面", status_unverified:"主界面尚未确认",
+    cache_range_miss:"请求超出正文缓存范围", cache_expired:"正文缓存到期",
   };
   const groups = [
     ["trace_switch","跨会话混合 · 逐次计时"],
@@ -243,7 +245,7 @@
     }
     if (ungrouped.length) {
       // 某些队列操作在命名阶段外还有少量方法调用，仍保留它们的实测时点。
-      const rest = span("阶段间调用", "ui", start(ungrouped[0]), Math.max(...ungrouped.map(end)));
+      const rest = span(sample.operation === "status" ? "核对登录状态" : "阶段间调用", "ui", start(ungrouped[0]), Math.max(...ungrouped.map(end)));
       rest.items = ungrouped;
       main.push(rest);
       main.sort((a,b) => a.from-b.from);
