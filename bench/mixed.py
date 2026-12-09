@@ -10,11 +10,13 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import unicodedata
 import zlib
 from pathlib import Path
 
 TARGET = {"kind": "file_transfer"}
-CHATS = {"文件传输助手": "file", "微信团队": "team", "mrd2242": "friend", "哈哈": "group"}
+FILE_NAMES = {"文件传输助手", "File Transfer"}
+READ_ALIASES = ("team", "friend", "group")
 DRAFT = "混合场景 MX02-草稿（不发送）"
 
 
@@ -24,7 +26,26 @@ def png():
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack("!IIBBBBB", 16, 12, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress((b"\0" + b"\x20\x8c\xd2" * 16) * 12)) + chunk(b"IEND", b"")
 
 
-def plan(run_id):
+def validate_targets(targets):
+    if not isinstance(targets, dict) or set(targets) - set(READ_ALIASES):
+        raise ValueError("read targets must be an object with optional team, friend and group keys")
+    for target in targets.values():
+        if not isinstance(target, dict) or set(target) - {"kind", "name", "chat_type"}:
+            raise ValueError("each read target must contain kind, name and optional chat_type")
+        name = target.get("name")
+        if (target.get("kind") != "name" or not isinstance(name, str) or not name.strip()
+                or len(name) > 256 or any(unicodedata.category(c) == "Cc" for c in name)
+                or target.get("chat_type") not in (None, "contact", "group")):
+            raise ValueError("read targets must be valid named contact/group targets")
+    return targets
+
+
+def concurrent_target(targets):
+    return next((alias for alias in READ_ALIASES if alias in targets), "file")
+
+
+def plan(run_id, read_targets=None):
+    read_targets = validate_targets({} if read_targets is None else read_targets)
     cases, phases = [], []
 
     def add(key, operation, group, body=None, path=None, chat="file", status=200, error="", optional=False):
@@ -44,7 +65,9 @@ def plan(run_id):
         return add(key, "current", group, chat=chat)
 
     def read(key, group, label="file"):
-        target = TARGET if label == "file" else {"kind": "name", "name": next(k for k, v in CHATS.items() if v == label)}
+        target = TARGET if label == "file" else read_targets.get(label)
+        if target is None:
+            return None
         return add(key, "read", group, {"target": target, "limit": 2}, chat=label, optional=label in ("friend", "group"))
 
     def text(key, group, conflict=False):
@@ -62,7 +85,7 @@ def plan(run_id):
                    status=409 if conflict else 200, error="draft_not_empty" if conflict else "")
 
     def phase(group, ids, **options):
-        phases.append(dict(group=group, cases=ids, **options))
+        phases.append(dict(group=group, cases=[key for key in ids if key is not None], **options))
 
     phase("baseline", [current("cold", "baseline"), current("warm1", "baseline"), current("warm2", "baseline"), read("same", "baseline"), current("after-same", "baseline")])
     ids = []
@@ -77,7 +100,7 @@ def plan(run_id):
           read("friend", "navigation", "friend"), read("group", "navigation", "group"),
           read("return-file", "navigation"), current("after-return", "navigation")])
     phase("idle-write", [image("jpeg-c", "idle-write", jpeg=True), current("jpeg-read1", "idle-write"), current("jpeg-read2", "idle-write")], delay=6.2)
-    phase("concurrent", [read("concurrent-team", "concurrent", "team"), file("file-c", "concurrent"),
+    phase("concurrent", [read("concurrent-target", "concurrent", concurrent_target(read_targets)), file("file-c", "concurrent"),
           current("concurrent-read1", "concurrent", "either"), current("concurrent-read2", "concurrent", "either")], parallel=True)
     phase("restore", [read("restore-file", "restore"), current("restored-current", "restore")])
     phase("burst", [current(f"burst-{i:02}", "burst") for i in range(16)], parallel=True, busy=True)
@@ -88,12 +111,16 @@ def plan(run_id):
     phase("invalid", [add("invalid-text", "send", "invalid", {}, status=400, error="invalid_send_request"),
           add("invalid-image", "image", "invalid", b"GIF89a........", "/v1/messages/send-image?kind=file_transfer", status=415, error="unsupported_image"),
           add("invalid-file", "file", "invalid", b"invalid", "/v1/messages/send-file?kind=file_transfer&filename=..", status=400, error="invalid_file")])
-    return {"run_id": run_id, "cases": cases, "phases": phases}
+    return {"run_id": run_id, "read_targets": read_targets, "cases": cases, "phases": phases}
 
 
-def sanitize(case, status, value, request_id, elapsed, client_id, run_id, busy=False):
+def sanitize(case, status, value, request_id, elapsed, client_id, run_id, busy=False, read_targets=None):
+    read_targets = {} if read_targets is None else read_targets
+    names = {"file": FILE_NAMES, **{alias: {target["name"]} for alias, target in read_targets.items()}}
+    title = value.get("chat")
+    aliases = [alias for alias, titles in names.items() if isinstance(title, str) and title in titles]
     code = value.get("error", {}).get("code", "")
-    alias = CHATS.get(value.get("chat"), "unknown")
+    alias = case["chat"] if case["chat"] in aliases else aliases[0] if len(aliases) == 1 else "unknown"
     matched = status == case["status"] and (not case["error"] or code == case["error"])
     if status == 200:
         if case["operation"] in ("current", "read"):
@@ -107,7 +134,7 @@ def sanitize(case, status, value, request_id, elapsed, client_id, run_id, busy=F
         elif case["operation"] == "snapshot":
             matched &= not value.get("truncated") and not value.get("issues")
         if case["chat"]:
-            matched &= alias in ("file", "team") if case["chat"] == "either" else alias == case["chat"]
+            matched &= bool(set(aliases) & {"file", concurrent_target(read_targets)}) if case["chat"] == "either" else case["chat"] in aliases
     outcome = "expected" if matched else "unexpected"
     if busy and status == 429 and code == "ui_busy":
         outcome = "busy"
@@ -155,7 +182,7 @@ def execute(args, manifest):
             value = json.loads(raw) if raw else {}
         except (ValueError, UnicodeDecodeError):
             value = {}
-        row = sanitize(case, response.code, value, response.headers.get("X-Request-Id"), (time.perf_counter() - started) * 1000, case["id"], manifest["run_id"], busy)
+        row = sanitize(case, response.code, value, response.headers.get("X-Request-Id"), (time.perf_counter() - started) * 1000, case["id"], manifest["run_id"], busy, manifest["read_targets"])
         if not row["request_id"]:
             row["outcome"] = "unexpected"
             row["missing_request_id"] = True
@@ -209,7 +236,8 @@ def loopback(value):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--run-id", default="mixed-mx02-20261209")
+    parser.add_argument("--run-id", required=True)
+    parser.add_argument("--targets", type=Path, help="optional private JSON file of named read-only targets")
     parser.add_argument("--plan", type=Path)
     parser.add_argument("--execute", action="store_true")
     parser.add_argument("--allow-send", action="store_true")
@@ -217,7 +245,11 @@ if __name__ == "__main__":
     parser.add_argument("--base-url", type=loopback, default="http://127.0.0.1:18708")
     parser.add_argument("--runtime-url", type=loopback, default="http://127.0.0.1:18700")
     args = parser.parse_args()
-    manifest = plan(args.run_id)
+    try:
+        targets = json.loads(args.targets.read_text()) if args.targets else {}
+        manifest = plan(args.run_id, targets)
+    except (ValueError, OSError) as error:
+        parser.error(str(error))
     if args.plan:
         args.plan.write_text(json.dumps(manifest, ensure_ascii=False, indent=2))
     if args.execute:

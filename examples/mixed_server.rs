@@ -8,15 +8,24 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use serde::Deserialize;
-use std::{collections::HashSet, error::Error, fs::OpenOptions, path::PathBuf, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    error::Error,
+    fs::OpenOptions,
+    path::PathBuf,
+    sync::Arc,
+};
 use wechat_ui_daemon::{
     http,
     ui::{UiConfig, UiService},
+    wechat::{ConversationTarget, ReadRequest},
 };
 
 #[derive(Deserialize)]
 struct Manifest {
     run_id: String,
+    #[serde(default)]
+    read_targets: HashMap<String, ConversationTarget>,
     cases: Vec<Case>,
 }
 #[derive(Deserialize)]
@@ -40,7 +49,20 @@ fn identifier(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
-fn allowed(case: &Case) -> bool {
+fn valid_read_targets(targets: &HashMap<String, ConversationTarget>) -> bool {
+    targets.iter().all(|(alias, target)| {
+        ["team", "friend", "group"].contains(&alias.as_str())
+            && matches!(target, ConversationTarget::Name { .. })
+            && ReadRequest {
+                target: target.clone(),
+                limit: 1,
+            }
+            .validate()
+            .is_ok()
+    })
+}
+
+fn allowed(case: &Case, read_targets: &HashMap<String, ConversationTarget>) -> bool {
     let path = case.path.split('?').next().unwrap_or("");
     match (case.method.as_str(), path) {
         ("GET", "/v1/messages/current" | "/v1/wechat/login/status" | "/v1/wechat/ui-tree") => {
@@ -60,13 +82,13 @@ fn allowed(case: &Case) -> bool {
             if value == serde_json::json!({}) {
                 return path == "/v1/messages/send";
             }
-            let target = &value["target"];
-            target == &serde_json::json!({"kind":"file_transfer"})
+            let Ok(target) = serde_json::from_value::<ConversationTarget>(value["target"].clone())
+            else {
+                return false;
+            };
+            matches!(target, ConversationTarget::FileTransfer {})
                 || (path == "/v1/messages/read"
-                    && target["kind"] == "name"
-                    && target["name"].as_str().is_some_and(|n| {
-                        ["微信团队", "mrd2242", "哈哈", "codex_search_none_20261209"].contains(&n)
-                    }))
+                    && read_targets.values().any(|allowed| allowed == &target))
         }
         _ => false,
     }
@@ -131,9 +153,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let manifest: Manifest = serde_json::from_slice(&std::fs::read(path)?)?;
     let mut ids = HashSet::new();
     if !identifier(&manifest.run_id)
+        || !valid_read_targets(&manifest.read_targets)
         || manifest.cases.len() > 128
         || manifest.cases.iter().any(|c| {
-            !identifier(&c.id) || !ids.insert(&c.id) || c.body.len() > 16384 || !allowed(c)
+            !identifier(&c.id)
+                || !ids.insert(&c.id)
+                || c.body.len() > 16384
+                || !allowed(c, &manifest.read_targets)
         })
     {
         return Err("unsupported acceptance manifest".into());
@@ -163,29 +189,69 @@ async fn main() -> Result<(), Box<dyn Error>> {
 mod tests {
     use super::*;
     #[test]
+    fn declared_names_are_read_only_and_chat_type_must_match() {
+        let target =
+            serde_json::json!({"kind":"name", "name":"synthetic contact", "chat_type":"contact"});
+        let targets = HashMap::from([(
+            "friend".into(),
+            serde_json::from_value(target.clone()).unwrap(),
+        )]);
+        assert!(valid_read_targets(&targets));
+        let case = |path: &str, target: serde_json::Value| Case {
+            id: "synthetic".into(),
+            method: "POST".into(),
+            path: path.into(),
+            body: serde_json::to_vec(&serde_json::json!({"target": target, "text":"synthetic"}))
+                .unwrap(),
+        };
+        assert!(allowed(
+            &case("/v1/messages/read", target.clone()),
+            &targets
+        ));
+        assert!(!allowed(
+            &case("/v1/messages/read", target.clone()),
+            &HashMap::new()
+        ));
+        for path in ["/v1/messages/send", "/v1/messages/draft"] {
+            assert!(!allowed(&case(path, target.clone()), &targets));
+        }
+        let other_type =
+            serde_json::json!({"kind":"name", "name":"synthetic contact", "chat_type":"group"});
+        assert!(!allowed(&case("/v1/messages/read", other_type), &targets));
+        let invalid = HashMap::from([("unknown".into(), targets["friend"].clone())]);
+        assert!(!valid_read_targets(&invalid));
+    }
+
+    #[test]
     fn sends_to_other_chats_and_unrelated_routes_are_never_admitted() {
+        let targets = HashMap::new();
         let case = |method: &str, path: &str, value: serde_json::Value| Case {
             id: "synthetic".into(),
             method: method.into(),
             path: path.into(),
             body: serde_json::to_vec(&value).unwrap(),
         };
-        assert!(!allowed(&case(
-            "POST",
-            "/v1/messages/send",
-            serde_json::json!({"target":{"kind":"name","name":"微信团队"},"text":"synthetic"})
-        )));
-        assert!(!allowed(&case(
-            "POST",
-            "/v1/wechat/login/start",
-            serde_json::json!({})
-        )));
+        assert!(!allowed(
+            &case(
+                "POST",
+                "/v1/messages/send",
+                serde_json::json!({"target":{"kind":"name","name":"微信团队"},"text":"synthetic"})
+            ),
+            &targets
+        ));
+        assert!(!allowed(
+            &case("POST", "/v1/wechat/login/start", serde_json::json!({})),
+            &targets
+        ));
         assert!(!identifier("../escape"));
-        assert!(allowed(&case(
-            "POST",
-            "/v1/messages/send",
-            serde_json::json!({"target":{"kind":"file_transfer"},"text":"synthetic"})
-        )));
+        assert!(allowed(
+            &case(
+                "POST",
+                "/v1/messages/send",
+                serde_json::json!({"target":{"kind":"file_transfer"},"text":"synthetic"})
+            ),
+            &targets
+        ));
     }
 
     #[tokio::test]
@@ -198,6 +264,7 @@ mod tests {
         let guard = Arc::new(Guard {
             manifest: Manifest {
                 run_id: "synthetic".into(),
+                read_targets: HashMap::new(),
                 cases: vec![Case {
                     id: "one".into(),
                     method: "POST".into(),

@@ -89,10 +89,12 @@ python3 bench/timeline.py server-events.jsonl \
 
 ## 混合读写场景 MX02
 
-`mixed.py --plan` 只生成离线计划；`--execute --allow-send` 才实际执行。计划包含文字、PNG/JPEG、小文件、草稿冲突、切会话和并发读取。发送与草稿目标限定文件传输助手；其他已配置会话只读。目标名称和允许范围固定在脚本及服务器白名单中，运行前应检查，不能将该套件视作通用任意目标压测工具。
+`mixed.py --plan` 只生成离线计划；`--execute --allow-send` 才实际执行。计划包含文字、PNG/JPEG、小文件、草稿冲突、切会话和并发读取。发送与草稿目标限定文件传输助手。默认没有其他会话目标；需要跨会话读取时，用 `--targets` 显式提供 JSON 配置，支持可选的 `team`、`friend`、`group` 别名。配置只扩大读取范围，不允许向这些会话写草稿或发送。
+
+可从 `bench/targets.example.json` 复制到已忽略的 `bench/targets.local.json`，填入自己的测试名称。实际配置和 manifest 都包含目标名称，应保存在本地。使用配置时，生成计划和执行须传同一个文件：
 
 ```bash
-python3 bench/mixed.py --run-id mixed-demo-01 --plan /absolute/path/manifest.json
+python3 bench/mixed.py --run-id mixed-demo-01 --targets bench/targets.local.json --plan /absolute/path/manifest.json
 cargo build --locked --release --example mixed_server
 WECHAT_UI_PID=12345 \
   WECHAT_MIXED_MANIFEST=/absolute/path/manifest.json \
@@ -103,13 +105,16 @@ WECHAT_UI_PID=12345 \
 确认计划中的实际消息与目标后，在同一 Linux 用户下执行。需要系统 Python 的 Gio，正式服务用于提供运行信息和初始目标读取：
 
 ```bash
-python3 bench/mixed.py --run-id mixed-demo-01 --execute --allow-send --output /absolute/path/new-output
+python3 bench/mixed.py --run-id mixed-demo-01 --targets bench/targets.local.json \
+  --execute --allow-send --output /absolute/path/new-output
 # 将诊断服务器日志保存为 new-output/server.jsonl，再生成汇总和网页。
 python3 bench/mixed_report.py /absolute/path/new-output \
   --html /absolute/path/new-output/timeline.html
 ```
 
-manifest 的 run ID、case ID、路径、方法和原始字节逐项核对，每项持久标记只接受一次。服务端计划与客户端执行需使用相同 run ID；新一轮需新 run ID、计划、标记和输出目录；不要删除旧标记来重发同一轮。异常不自动重试，已提交的并发请求先排空。
+省略 `--targets` 时，只运行文件传输助手相关读取；对应的外部会话读取场景不会加入计划。`--run-id` 必填。
+
+manifest 的只读目标、run ID、case ID、路径、方法和原始字节逐项核对，每项持久标记只接受一次。服务端计划与客户端执行需使用相同 run ID；新一轮需新 run ID、计划、标记和输出目录；不要删除旧标记来重发同一轮。异常不自动重试，已提交的并发请求先排空。
 
 默认 HTML 模板已包含在 `bench/templates/mixed-timeline.html`；可用 `--template` 替换。`mixed_report.py` 同时生成 `summary.json` 和 `requests.md`。模板和数据合并不自动删除敏感内容，应使用已脱敏记录。
 

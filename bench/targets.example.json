@@ -1,0 +1,4 @@
+{
+  "friend": {"kind": "name", "name": "测试联系人", "chat_type": "contact"},
+  "group": {"kind": "name", "name": "测试群聊", "chat_type": "group"}
+}
