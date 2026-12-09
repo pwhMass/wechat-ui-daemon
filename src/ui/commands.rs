@@ -3,6 +3,8 @@
 mod conversation;
 mod draft;
 mod image;
+#[cfg(target_os = "linux")]
+pub(super) mod intro;
 mod login;
 mod send;
 

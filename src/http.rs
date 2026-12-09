@@ -198,6 +198,7 @@ impl IntoResponse for ReadError {
             | Self::NoCurrentConversation
             | Self::AmbiguousConversation
             | Self::LoginUnknown
+            | Self::PopupBlocked
             | Self::QrUnavailable
             | Self::WindowChanged
             | Self::ActionOutcomeUnknown

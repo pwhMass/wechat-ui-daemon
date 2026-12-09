@@ -128,7 +128,7 @@ async fn prepare(
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
-    let ui = UiService::start(UiConfig::bound_to(pid, address)?);
+    let ui = UiService::start_with_intro_cleanup(UiConfig::bound_to(pid, address)?);
     let deadline = Instant::now() + Duration::from_secs(if mode == "managed" { 45 } else { 10 });
     loop {
         session.check()?;

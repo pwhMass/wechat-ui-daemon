@@ -130,16 +130,67 @@ impl UiService {
     }
 
     fn start_with_index(config: UiConfig, reuse_index: bool) -> Self {
+        Self::start_worker(config, reuse_index, false)
+    }
+
+    /// 正式 daemon 启用首次介绍窗口自动收尾。库与诊断入口继续保持被动。
+    #[cfg(target_os = "linux")]
+    pub fn start_with_intro_cleanup(config: UiConfig) -> Self {
+        Self::start_worker(config, true, true)
+    }
+
+    fn start_worker(config: UiConfig, reuse_index: bool, auto_intro: bool) -> Self {
         // 只克隆 sender，不创建新 worker；所有 HTTP 调用共享同一个串行执行者。
         let (sender, mut receiver) = mpsc::channel::<Queued>(8);
         tokio::spawn(async move {
             let config = Backend::new(config, reuse_index);
-            while let Some(Queued {
-                request,
-                context,
-                enqueued,
-            }) = receiver.recv().await
-            {
+            #[cfg(target_os = "linux")]
+            let startup = if auto_intro {
+                let signal = std::sync::Arc::new(super::startup::Startup::new());
+                config.session.lock().await.enable_startup(signal.clone());
+                Some(signal)
+            } else {
+                None
+            };
+            #[cfg(not(target_os = "linux"))]
+            let _ = auto_intro;
+            loop {
+                // 关闭 HTTP 服务后不再启动新的自动动作；已经执行的动作仍会先收尾。
+                if receiver.is_closed() && receiver.is_empty() {
+                    break;
+                }
+                #[cfg(target_os = "linux")]
+                let queued = tokio::select! {
+                    biased;
+                    () = async {
+                        match &startup {
+                            Some(signal) => signal.notified().await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        if let Some(signal) = &startup && signal.armed() {
+                            let context = Context::current();
+                            let started = Instant::now();
+                            let result = context.scope(super::commands::intro::dismiss(&config, signal)).await;
+                            context.complete("startup_intro", result.as_ref().err().map_or("ok", |e|e.code()), 0.0, started.elapsed().as_secs_f64()*1000.0, true);
+                            if let Err(error) = result {
+                                tracing::warn!(code=error.code(), "first-run introduction check did not complete");
+                            }
+                        }
+                        continue;
+                    },
+                    queued = receiver.recv() => queued,
+                };
+                #[cfg(not(target_os = "linux"))]
+                let queued = receiver.recv().await;
+                let Some(Queued {
+                    request,
+                    context,
+                    enqueued,
+                }) = queued
+                else {
+                    break;
+                };
                 let wait_ms = enqueued.elapsed().as_secs_f64() * 1000.0;
                 if request.canceled() {
                     context.queue("canceled_before_start", wait_ms);

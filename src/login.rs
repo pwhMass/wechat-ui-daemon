@@ -9,6 +9,8 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 
+pub(crate) mod intro;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LoginState {
@@ -17,6 +19,7 @@ pub enum LoginState {
     WaitingForConfirmation,
     LoggedIn,
     QrExpired,
+    BlockedByPopup,
     Unknown,
 }
 
@@ -134,6 +137,13 @@ fn observe(snapshot: &UiSnapshot) -> Observation<'_> {
             .filter(|n| n.role == "frame" && snapshot.is_visible(n) && !n.name_truncated),
     );
     let Some(frame) = frame else {
+        if snapshot.nodes.iter().any(|n| {
+            intro::is_wechat_frame(n)
+                && snapshot.is_visible(n)
+                && intro::has_main_controls(snapshot, n.id)
+        }) {
+            result.status.state = LoginState::BlockedByPopup;
+        }
         return result;
     };
     if !["Weixin", "WeChat", "微信"].contains(&frame.name.as_str()) {
@@ -159,12 +169,6 @@ fn observe(snapshot: &UiSnapshot) -> Observation<'_> {
             .iter()
             .any(|n| n.role == "label" && names.contains(&normalized(&n.name).as_str()))
     };
-    let chats = visible
-        .iter()
-        .any(|n| n.role == "list" && ["会话", "Chats"].contains(&n.name.as_str()));
-    let search = visible.iter().any(|n| {
-        n.role == "text" && ["搜索", "Search"].contains(&n.name.as_str()) && n.state.editable
-    });
     result.frame = Some(frame);
     result.login = button(LOGIN);
     result.switch_account = button(SWITCH);
@@ -177,7 +181,19 @@ fn observe(snapshot: &UiSnapshot) -> Observation<'_> {
     let confirm = label(CONFIRM);
     let expired = label(EXPIRED);
     let login_page = result.login.is_some() && result.switch_account.is_some();
-    let main = chats && search;
+    let main = intro::has_main_controls(snapshot, frame.id);
+    // Qt 的自定义菜单也可能以 application 下的 filler 暴露，而不是 frame/dialog。
+    if main
+        && snapshot.nodes.iter().any(|n| {
+            n.id != frame.id
+                && n.parent == frame.parent
+                && n.bounds.is_some_and(crate::model::Rect::has_area)
+                && snapshot.is_visible(n)
+        })
+    {
+        result.status.state = LoginState::BlockedByPopup;
+        return result;
+    }
     // 同时出现主界面和登录标记，可能是页面切换中的混合快照，应继续报告 Unknown。
     if main && (scan || confirm || expired || login_page) {
         return result;
@@ -251,6 +267,7 @@ pub(crate) fn plan(
         },
         LoginState::QrExpired => ("refreshed_qr", observation.refresh),
         LoginState::Unknown => return Err(ReadError::LoginUnknown),
+        LoginState::BlockedByPopup => return Err(ReadError::PopupBlocked),
     };
     Ok(Some((
         action,

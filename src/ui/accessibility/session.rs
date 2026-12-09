@@ -24,6 +24,7 @@ mod checkpoints;
 mod conversation_access;
 mod draft_access;
 mod events;
+mod intro_access;
 mod send_access;
 
 pub(in crate::ui) use checkpoints::CheckedWindow;
@@ -52,6 +53,7 @@ struct Cached {
 /// 一个 worker 只持有一个 Session。稳定读取只检查四个关键节点，并复用消息行；
 /// 草稿另持定位索引，但空草稿判断、写入和回读都直接查询输入框。
 pub(in crate::ui) struct Session {
+    startup: Option<Arc<crate::ui::startup::Startup>>,
     config: UiConfig,
     connected: Option<Connected>,
     cached: Option<Cached>,
@@ -66,6 +68,7 @@ impl Session {
     }
     pub(in crate::ui) fn new(config: UiConfig) -> Self {
         Self {
+            startup: None,
             config,
             connected: None,
             cached: None,
@@ -73,6 +76,10 @@ impl Session {
             generation: 0,
             revision: 0,
         }
+    }
+
+    pub(in crate::ui) fn enable_startup(&mut self, signal: Arc<crate::ui::startup::Startup>) {
+        self.startup = Some(signal);
     }
 
     pub(in crate::ui) fn invalidate(&mut self) {
@@ -116,7 +123,7 @@ impl Session {
         }
         if self.connected.is_none() {
             let (bus, root, _) = super::connection::connect_root(&self.config).await?;
-            let invalidation = Arc::new(Invalidation::default());
+            let invalidation = Arc::new(Invalidation::with_startup(self.startup.clone()));
             let events = events::EventWatch::start(&bus, &root, invalidation.clone())
                 .await
                 .ok();
@@ -130,6 +137,9 @@ impl Session {
                 discovered: false,
                 opened: Instant::now(),
             });
+            if let Some(signal) = &self.startup {
+                signal.request();
+            }
         }
         Ok(())
     }

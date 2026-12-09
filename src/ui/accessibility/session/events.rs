@@ -80,9 +80,13 @@ impl EventWatch {
                             let header=message.header();
                             if header.interface().is_some_and(|i|i.as_str().starts_with("org.a11y.atspi.Event.") || i.as_str()=="org.a11y.atspi.Cache") {
                                 if changes_window(&message, &root) {
+                                    tracing::debug!(interface=?header.interface(), member=?header.member(), path=?header.path(), "AT-SPI window structure changed");
                                     state.window_changed();
                                 } else {
                                     state.changed();
+                                }
+                                if starts_window(&message, &root) && let Some(signal) = &state.startup {
+                                    signal.request();
                                 }
                                 if state.has_image_waiters()
                                     && let Some(insertion) = editor_text_change(&message, "insert")
@@ -145,6 +149,25 @@ fn changes_window(message: &Message, root: &ObjectRefOwned) -> bool {
         ),
         _ => false,
     }
+}
+
+fn starts_window(message: &Message, root: &ObjectRefOwned) -> bool {
+    let header = message.header();
+    matches!(
+        (
+            header.interface().map(|v| v.as_str()),
+            header.member().map(|v| v.as_str())
+        ),
+        (Some("org.a11y.atspi.Event.Window"), Some("Create"))
+    ) || (header
+        .interface()
+        .is_some_and(|v| v.as_str() == "org.a11y.atspi.Event.Object")
+        && header
+            .member()
+            .is_some_and(|v| v.as_str() == "ChildrenChanged")
+        && header
+            .path()
+            .is_some_and(|v| v.as_str() == root.path_as_str()))
 }
 
 fn editor_deletion(message: &Message) -> Option<EditorTextChange> {
@@ -230,6 +253,11 @@ mod tests {
                 .build(&())
                 .unwrap();
             assert_eq!(changes_window(&message, &root), expected);
+            assert_eq!(
+                starts_window(&message, &root),
+                (path == "/app" && member == "ChildrenChanged")
+                    || (interface == "org.a11y.atspi.Event.Window" && member == "Create")
+            );
         }
     }
 

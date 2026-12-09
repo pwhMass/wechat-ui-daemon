@@ -17,6 +17,12 @@ pub(super) struct WindowRevision {
 }
 
 impl WindowRevision {
+    // 首次介绍出现时可能有两个 frame，尚不能建立单主窗口的几何监听。
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) fn topology_is_current(&self) -> bool {
+        self.watch.events_healthy.load(Ordering::Acquire)
+            && self.watch.window_version() == self.version
+    }
     pub(super) fn is_current(&self) -> bool {
         self.watch.healthy() && self.watch.window_version() == self.version
     }
@@ -88,6 +94,8 @@ impl EditorTextChange {
 /// 收到的通知被一次“清脏”覆盖。所有原子字段仅控制缓存，不能代替实际 UI 核对。
 #[derive(Default)]
 pub(super) struct Invalidation {
+    #[cfg(target_os = "linux")]
+    pub(super) startup: Option<Arc<super::startup::Startup>>,
     version: AtomicU64,
     window_version: AtomicU64,
     send_updates: watch::Sender<Option<EditorTextChange>>,
@@ -98,6 +106,13 @@ pub(super) struct Invalidation {
     pub(super) geometry_healthy: AtomicBool,
 }
 impl Invalidation {
+    #[cfg(target_os = "linux")]
+    pub(super) fn with_startup(startup: Option<Arc<super::startup::Startup>>) -> Self {
+        Self {
+            startup,
+            ..Self::default()
+        }
+    }
     #[cfg(target_os = "linux")]
     pub(super) fn subscribe_image_updates(
         &self,
@@ -124,7 +139,7 @@ impl Invalidation {
         self.window_version.fetch_add(1, Ordering::AcqRel);
         self.changed();
     }
-    fn window_version(&self) -> u64 {
+    pub(super) fn window_version(&self) -> u64 {
         self.window_version.load(Ordering::Acquire)
     }
     pub(super) fn window_revision(self: &Arc<Self>) -> WindowRevision {
@@ -277,6 +292,22 @@ mod tests {
         updates.changed().await.unwrap();
         assert!(updates.borrow().is_none());
         assert!(state.subscribe_send_updates().is_none());
+    }
+
+    #[test]
+    fn intro_guard_requires_window_events_but_not_a_single_frame_geometry_watch() {
+        let state = Arc::new(Invalidation::default());
+        state.events_healthy.store(true, Ordering::Release);
+        let revision = state.window_revision();
+        assert!(revision.topology_is_current());
+        assert!(!revision.is_current());
+        state.changed();
+        assert!(revision.topology_is_current());
+        state.window_changed();
+        assert!(!revision.topology_is_current());
+        let revision = state.window_revision();
+        state.event_lost();
+        assert!(!revision.topology_is_current());
     }
 
     #[test]

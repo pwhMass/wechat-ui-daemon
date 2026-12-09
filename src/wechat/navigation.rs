@@ -33,6 +33,7 @@ pub(crate) fn select(
     match login::status(snapshot).state {
         LoginState::LoggedIn => {}
         LoginState::Unknown => return Err(ReadError::LoginUnknown),
+        LoginState::BlockedByPopup => return Err(ReadError::PopupBlocked),
         _ => return Err(ReadError::WechatNotLoggedIn),
     }
     let list = sidebar(snapshot)?;

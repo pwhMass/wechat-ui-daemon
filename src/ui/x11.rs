@@ -23,6 +23,9 @@ use x11rb::{
     utils::RawFdContainer,
 };
 
+mod intro;
+pub(super) use intro::close_intro;
+
 type XConnection = RustConnection<DeadlineStream>;
 
 mod clipboard;
@@ -699,6 +702,7 @@ impl GeometryWatch {
                                 | Event::DestroyNotify(_)
                                 | Event::ReparentNotify(_)
                         ) {
+                            tracing::debug!(?event, "X11 window structure changed");
                             state.window_changed();
                             if matches!(&event,
                                 Event::ConfigureNotify(e)

@@ -6,6 +6,8 @@ mod commands;
 #[cfg(any(target_os = "linux", test))]
 mod invalidation;
 mod queue;
+#[cfg(any(target_os = "linux", test))]
+mod startup;
 #[cfg(target_os = "linux")]
 mod x11;
 

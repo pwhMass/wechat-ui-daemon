@@ -62,7 +62,9 @@ pub(in crate::ui) async fn start_login(
             let observed = match action {
                 "clicked_login" => matches!(
                     status.state,
-                    LoginState::WaitingForConfirmation | LoginState::LoggedIn
+                    LoginState::WaitingForConfirmation
+                        | LoginState::LoggedIn
+                        | LoginState::BlockedByPopup
                 ),
                 "shown_qr" | "refreshed_qr" => status.state == LoginState::WaitingForScan,
                 _ => false,
