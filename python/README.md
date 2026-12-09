@@ -117,4 +117,4 @@ python/.venv/bin/python -m unittest discover -s python/tests -v
 python/.venv/bin/python -m build python
 ```
 
-测试只使用合成响应和本机假 HTTP 服务，不连接真实微信。源码包和 wheel 输出到 `python/dist/`。
+测试只使用合成响应和本机假 HTTP 服务，不连接真实微信。CI 在 Python 3.10 和 3.14 上构建 wheel、安装后运行这些测试。源码包和 wheel 输出到 `python/dist/`。

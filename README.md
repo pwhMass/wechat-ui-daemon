@@ -233,6 +233,8 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
+CI 在 Linux 上使用 Rust 1.100.0 执行格式、Clippy、全部测试目标和 release 构建；Python 3.10 / 3.14 从 wheel 安装后运行客户端和离线压测测试。CI 不登录真实微信，现场验收用例保持手动执行。
+
 `WECHAT_UI_LOG_FORMAT=json` 配合 `RUST_LOG=info,wechat_ui_daemon::telemetry=debug` 启用请求和阶段计时；默认不输出详细计时，不记录消息正文或会话名。诊断服务器、压测和时间线见 [bench/README.md](bench/README.md)，脱敏布局样本见 [tests/fixtures/README.md](tests/fixtures/README.md)。
 
 本地研究资料在忽略的 `doc/` 中，不随仓库分发。公开接口以本 README 和 Python 客户端说明为准。
