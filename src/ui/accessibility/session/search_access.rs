@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: MIT
 //! Ephemeral search results are never added to the persistent message index.
 
-use super::super::{capture::Captured, object};
+use super::super::{
+    capture::{Captured, Scope, capture_on},
+    object,
+};
 use crate::{
     error::ReadError,
     login::{self, LoginState},
+    model::{UiNode, UiSnapshot},
     telemetry,
     ui::{Target, invalidation::Invalidation},
     wechat::{ConversationTarget, navigation::search},
@@ -39,14 +43,47 @@ impl SearchRegion {
 pub(in crate::ui) struct SearchAccess {
     bus: Connection,
     search: ObjectRefOwned,
-    editor: ObjectRefOwned,
+    editor: Option<ObjectRefOwned>,
     root: ObjectRefOwned,
     frame: ObjectRefOwned,
+    pid: u32,
     target: Target,
     updates: watch::Receiver<()>,
     popup: Option<ObjectRefOwned>,
     owned_query: Option<String>,
     english: bool,
+}
+
+fn locate_controls(
+    snapshot: &UiSnapshot,
+) -> Result<(&UiNode, &UiNode, Option<&UiNode>), ReadError> {
+    let mut searches = snapshot.nodes.iter().filter(|node| {
+        node.role == "text"
+            && node.state.editable
+            && ["搜索", "Search"].contains(&node.name.as_str())
+            && snapshot.is_visible(node)
+    });
+    let search = searches.next().ok_or(ReadError::IncompleteSnapshot)?;
+    if searches.next().is_some() {
+        return Err(ReadError::IncompleteSnapshot);
+    }
+    let frame = snapshot
+        .frame_of(search)
+        .and_then(|id| snapshot.node(id))
+        .ok_or(ReadError::ConversationChanged)?;
+    let mut editors = snapshot.nodes.iter().filter(|node| {
+        node.id != search.id
+            && node.role == "text"
+            && node.state.editable
+            && snapshot.is_visible(node)
+            && snapshot.frame_of(node) == Some(frame.id)
+    });
+    // 登录后可能停在空白消息区，打开第一个会话时编辑框才会出现。
+    let editor = editors.next();
+    if editors.next().is_some() {
+        return Err(ReadError::NoCurrentConversation);
+    }
+    Ok((search, frame, editor))
 }
 
 impl SearchAccess {
@@ -58,43 +95,14 @@ impl SearchAccess {
             _ => return Err(ReadError::WechatNotLoggedIn),
         }
         let snapshot = &captured.snapshot;
-        let searches: Vec<_> = snapshot
-            .nodes
-            .iter()
-            .filter(|n| {
-                n.role == "text"
-                    && n.state.editable
-                    && ["搜索", "Search"].contains(&n.name.as_str())
-                    && snapshot.is_visible(n)
-            })
-            .collect();
-        let [search] = searches.as_slice() else {
-            return Err(ReadError::IncompleteSnapshot);
-        };
-        let frame = snapshot
-            .frame_of(search)
-            .and_then(|id| snapshot.node(id))
-            .ok_or(ReadError::ConversationChanged)?;
-        let editors: Vec<_> = snapshot
-            .nodes
-            .iter()
-            .filter(|n| {
-                n.id != search.id
-                    && n.role == "text"
-                    && n.state.editable
-                    && snapshot.is_visible(n)
-                    && snapshot.frame_of(n) == Some(frame.id)
-            })
-            .collect();
-        let [editor] = editors.as_slice() else {
-            return Err(ReadError::NoCurrentConversation);
-        };
+        let (search, frame, editor) = locate_controls(snapshot)?;
         Ok(Self {
             bus: captured.bus.clone(),
             search: captured.objects[search.id].clone(),
-            editor: captured.objects[editor.id].clone(),
+            editor: editor.map(|node| captured.objects[node.id].clone()),
             root: captured.objects[frame.parent.ok_or(ReadError::IncompleteSnapshot)?].clone(),
             frame: captured.objects[frame.id].clone(),
+            pid: snapshot.pid,
             target: Target {
                 frame: frame.bounds.ok_or(ReadError::ConversationChanged)?,
                 frame_name: frame.name.clone(),
@@ -475,25 +483,62 @@ impl SearchAccess {
         let deadline = Instant::now() + BUDGET;
         loop {
             self.updates.borrow_and_update();
-            let name = tokio::time::timeout_at(
-                deadline,
-                object::read_name(&self.bus, &self.editor, "editor"),
-            )
-            .await;
             if self.bus.is_closed() {
                 return Err(ReadError::ConversationChanged);
             }
-            if let Ok(Ok(name)) = name {
-                if crate::wechat::navigation::matches_title(requested, &name) {
-                    return Ok(());
+            if let Some(editor) = &self.editor {
+                let name = tokio::time::timeout_at(
+                    deadline,
+                    object::read_name(&self.bus, editor, "editor"),
+                )
+                .await;
+                match name {
+                    Ok(Ok(name)) if crate::wechat::navigation::matches_title(requested, &name) => {
+                        return Ok(());
+                    }
+                    Ok(Ok(_)) => {}
+                    Ok(Err(_)) => self.editor = None,
+                    Err(_) => return Err(ReadError::ConversationNotOpened),
                 }
-            } else {
-                return Err(ReadError::ConversationNotOpened);
+            }
+            if self.editor.is_none()
+                && let Some(editor) = tokio::time::timeout_at(
+                    deadline,
+                    Box::pin(self.discover_opened_editor(requested)),
+                )
+                .await
+                .map_err(|_| ReadError::ConversationNotOpened)??
+            {
+                self.editor = Some(editor);
+                return Ok(());
             }
             if Instant::now() >= deadline {
                 return Err(ReadError::ConversationNotOpened);
             }
             self.wake(deadline).await;
+        }
+    }
+
+    async fn discover_opened_editor(
+        &self,
+        requested: &ConversationTarget,
+    ) -> Result<Option<ObjectRefOwned>, ReadError> {
+        // 只在缺少可用编辑框引用时重新定位，导航采集跳过消息和侧栏行。
+        let captured = capture_on(&self.bus, &self.root, self.pid, Scope::Navigation).await?;
+        let snapshot = &captured.snapshot;
+        match crate::wechat::current_conversation(snapshot) {
+            Ok(chat)
+                if snapshot
+                    .frame_of(chat.editor)
+                    .is_some_and(|id| captured.objects[id] == self.frame)
+                    && crate::wechat::navigation::matches_title(requested, &chat.editor.name) =>
+            {
+                Ok(Some(captured.objects[chat.editor.id].clone()))
+            }
+            Ok(_) | Err(ReadError::NoCurrentConversation | ReadError::IncompleteSnapshot) => {
+                Ok(None)
+            }
+            Err(error) => Err(error),
         }
     }
 
@@ -511,7 +556,10 @@ impl SearchAccess {
             self.set_query("").await?;
         }
         self.popup = None;
-        self.focus(&self.editor).await
+        if let Some(editor) = &self.editor {
+            self.focus(editor).await?;
+        }
+        Ok(())
     }
 }
 
@@ -519,6 +567,21 @@ impl SearchAccess {
 mod tests {
     use super::*;
     use crate::wechat::ChatType;
+
+    #[test]
+    fn search_can_start_on_the_logged_in_main_window_without_a_chat_editor() {
+        let mut snapshot: UiSnapshot = serde_json::from_str(include_str!(
+            "../../../../tests/fixtures/visible-friend.json"
+        ))
+        .unwrap();
+        let (_, _, editor) = locate_controls(&snapshot).unwrap();
+        let editor_id = editor.unwrap().id;
+        snapshot.nodes[editor_id].state.visible = false;
+        assert_eq!(login::status(&snapshot).state, LoginState::LoggedIn);
+        let (search, frame, editor) = locate_controls(&snapshot).unwrap();
+        assert!(editor.is_none());
+        assert_eq!(snapshot.frame_of(search), Some(frame.id));
+    }
 
     #[test]
     fn switching_type_cannot_reuse_a_same_name_draft_binding() {
