@@ -10,8 +10,12 @@ use std::{
 };
 
 pub(super) fn load_config() -> io::Result<Config> {
+    Config::parse(&read_config_file(CONFIG_PATH)?)
+}
+
+pub(super) fn read_config_file(path: &str) -> io::Result<String> {
     // 固定运行用户等约束来自这份配置，因此它必须由 root 管理，普通调用者不可改写。
-    let parent = fs::symlink_metadata(Path::new(CONFIG_PATH).parent().unwrap())?;
+    let parent = fs::symlink_metadata(Path::new(path).parent().unwrap())?;
     if !parent.is_dir() || parent.uid() != 0 || parent.mode() & 0o022 != 0 {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -21,14 +25,9 @@ pub(super) fn load_config() -> io::Result<Config> {
     let file = File::options()
         .read(true)
         // 拒绝末级符号链接，并在打开后校验文件描述符对应的元数据，而不只检查路径。
-        .custom_flags(nix::libc::O_NOFOLLOW)
-        .open(CONFIG_PATH)
-        .map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                "cannot open /etc/wechat-ui-daemon/config; run scripts/install.sh first",
-            )
-        })?;
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|error| io::Error::new(error.kind(), format!("cannot open {path}: {error}")))?;
     let metadata = file.metadata()?;
     if !metadata.is_file() || metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
         return Err(io::Error::new(
@@ -44,7 +43,7 @@ pub(super) fn load_config() -> io::Result<Config> {
             "configuration is too large",
         ));
     }
-    Config::parse(&contents)
+    Ok(contents)
 }
 
 pub(super) fn fixed_user(config: &Config) -> io::Result<User> {

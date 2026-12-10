@@ -75,15 +75,37 @@ listen=127.0.0.1:18700
 locale=zh_CN.UTF-8
 ```
 
-仅接受这四个键。`locale` 支持 `zh_CN.UTF-8`、`en_US.UTF-8`、`C.UTF-8`，只影响本服务新启动的子进程；连接已有微信时沿用其语言。已有实例需提前启用 Qt 无障碍支持，例如 `QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1`。
+`locale` 支持 `zh_CN.UTF-8`、`en_US.UTF-8`、`C.UTF-8`，只影响本服务新启动的子进程，连接已有微信时沿用其语言。已有实例需提前启用 Qt 无障碍支持，例如 `QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1`。
 
 服务使用 `/run/lock/wechat-ui-daemon.lock` 保证全机单服务，换端口不能绕过。`WECHAT_UI_LISTEN` 可覆盖监听地址，`RUST_LOG` 控制日志级别。微信 PID 和 D-Bus 地址由运行管理器发现，不作为正式程序的手工启动参数。
 
-HTTP 当前没有内建认证，默认只监听 `127.0.0.1:18700`。客户端在其他机器时可使用 SSH 转发：
+HTTP 默认只监听 `127.0.0.1:18700`。省略 `auth` 时不要求 API Key。客户端在其他机器时可以走 SSH 转发：
 
 ```bash
 ssh -N -L 18700:127.0.0.1:18700 user@server
 ```
+
+### 启用远程 HTTPS
+
+使用包含 HTTPS 脚本的发布包，或从当前源码构建并安装 Daemon。配置时填写客户端实际访问的公网 IP 或主机名：
+
+```bash
+sudo scripts/enable-https.sh --address 203.0.113.10
+```
+
+脚本在 Ubuntu 或 Debian 上按需通过 Caddy 官方 APT 源安装 Caddy，生成管理员 Key，设置 `auth=required`，并启用两个 systemd 服务。已有 Caddy 需使用 `caddy.service`、`/etc/caddy/Caddyfile` 和本机默认管理地址 `127.0.0.1:2019`。用 IP 访问时，脚本设置 `default_sni`，使云主机经过 NAT 时也能选中对应证书。
+
+Caddy 用 `tls internal` 提供公网 `443/tcp`，脚本使用的 Daemon 地址是 `127.0.0.1:18700`。启用鉴权后 Daemon 只允许监听回环地址。云防火墙需要允许客户端访问 `443`。脚本在本机使用实际访问地址验证证书和鉴权，再导出 `/etc/wechat-ui-daemon/client-connection.json`。
+
+通过已经验证服务器身份的 SSH 取回连接文件。下面的 SSH 账号需要有权读取该文件，例如已经配置了非交互式 sudo：
+
+```bash
+(umask 077; ssh user@server 'sudo -n cat /etc/wechat-ui-daemon/client-connection.json' > client-connection.json)
+```
+
+连接文件含管理员 Key，应当作为凭据保存。Python 通过 `WeChatClient.from_config("client-connection.json")` 加载。更新 Daemon 仍使用原来的安装脚本和 systemd。保留 Daemon 的 `/etc/wechat-ui-daemon` 配置及 Caddy 的数据目录，升级后原 Key 和根证书继续可用。
+
+启用鉴权后，HTTP 请求使用 `Authorization: Bearer <key>`。Daemon 从 `/etc/wechat-ui-daemon/api-keys` 加载权限，每行格式为 `名称 权限 SHA-256`。Key 为 32 字节随机数的 64 字符十六进制表示，哈希对这 64 个字符计算，不含换行。按需增加 `read` 或 `send` 条目。前者仅允许读取会话，后者仅允许发送文字、图片和文件。`admin` 可访问全部接口，包括健康、运行状态和登录。修改或删除条目后重启 Daemon。
 
 ## Python 客户端
 
@@ -230,6 +252,8 @@ curl --fail http://127.0.0.1:18700/v1/wechat/login/qr -o login-qr.png
 | HTTP / 错误码 | 处理方式 |
 | --- | --- |
 | 400 / `invalid_*` | 检查参数；JSON 不接受未知字段 |
+| 401 / `unauthorized` | 提供有效 API Key |
+| 403 / `forbidden` | 使用有该操作权限的 Key |
 | 404 / `conversation_not_found` | 本地搜索未找到匹配目标 |
 | 409 / `ambiguous_target_conversation` | 无法唯一匹配，必要时指定 `chat_type` |
 | 409 / `wechat_not_logged_in`、`login_session_changed` | 完成登录后重新提交新任务 |

@@ -39,7 +39,14 @@ pub(crate) fn listen_address(config: &Config) -> std::io::Result<SocketAddr> {
         Err(std::env::VarError::NotPresent) => config.listen.to_string(),
         Err(error) => return Err(io::Error::new(io::ErrorKind::InvalidInput, error)),
     };
-    value
+    let address: SocketAddr = value
         .parse()
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid HTTP listen address"))
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid HTTP listen address"))?;
+    if config.auth_required && !address.ip().is_loopback() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "API key authentication requires a loopback listener behind an HTTPS proxy",
+        ));
+    }
+    Ok(address)
 }

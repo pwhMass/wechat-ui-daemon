@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping
+import json
 from os import PathLike, fstat
 from pathlib import Path
+import ssl
 from types import TracebackType
 from typing import Any, Literal
 
@@ -39,6 +41,42 @@ class WeChatClient:
             base_url=base_url.rstrip("/") + "/", timeout=timeout, headers=headers,
             transport=transport if transport is not None else httpx.HTTPTransport(retries=0, trust_env=False),
             follow_redirects=False, trust_env=False,
+        )
+
+    @classmethod
+    def from_config(
+        cls, path: str | PathLike[str], *, timeout: float | httpx.Timeout | None = 120.0,
+    ) -> WeChatClient:
+        """Load a connection file exported by the HTTPS setup script."""
+        try:
+            config = json.loads(Path(path).read_text(encoding="utf-8"))
+        except (UnicodeError, ValueError):
+            raise ValueError("invalid connection config JSON") from None
+        if not isinstance(config, dict):
+            raise ValueError("connection config must be a JSON object")
+        base_url = config.get("base_url")
+        root_ca = config.get("root_ca")
+        api_key = config.get("api_key")
+        if not isinstance(base_url, str) or not isinstance(root_ca, str):
+            raise ValueError("connection config requires base_url and root_ca")
+        if not isinstance(api_key, str) or len(api_key) != 64 or any(
+            character not in "0123456789abcdefABCDEF" for character in api_key
+        ):
+            raise ValueError("connection config requires a 64-character hexadecimal API key")
+        try:
+            url = httpx.URL(base_url)
+        except httpx.InvalidURL:
+            raise ValueError("connection config requires an HTTPS origin") from None
+        if (
+            url.scheme != "https" or not url.host or url.userinfo
+            or url.path != "/" or url.query or url.fragment
+        ):
+            raise ValueError("connection config requires an HTTPS origin")
+        tls = ssl.create_default_context(cadata=root_ca)
+        return cls(
+            str(url), timeout=timeout,
+            headers={"Authorization": f"Bearer {api_key}"},
+            transport=httpx.HTTPTransport(verify=tls, retries=0, trust_env=False),
         )
 
     def __enter__(self) -> WeChatClient:

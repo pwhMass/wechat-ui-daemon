@@ -31,6 +31,7 @@ trap 'rm -rf -- "$staging"' EXIT
 install -d -- "$staging/$bundle/scripts" "$staging/$bundle/deploy"
 install -m 0755 -- "$binary" "$staging/$bundle/wechat-ui-daemon"
 install -m 0755 -- "$project_root"/scripts/install{,-ubuntu-deps}.sh "$staging/$bundle/scripts/"
+install -m 0755 -- "$project_root/scripts/enable-https.sh" "$staging/$bundle/scripts/"
 install -m 0644 -- "$project_root/LICENSE" "$staging/$bundle/"
 install -m 0644 -- "$project_root/deploy/wechat-ui-daemon.service.in" "$staging/$bundle/deploy/"
 

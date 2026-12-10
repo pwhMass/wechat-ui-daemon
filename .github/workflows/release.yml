@@ -49,6 +49,9 @@ jobs:
           ./wechat-ui-daemon --version
           ./scripts/install.sh --help
           ./scripts/install-ubuntu-deps.sh --help
+          if [ -f "$GITHUB_WORKSPACE/scripts/enable-https.sh" ]; then
+            ./scripts/enable-https.sh --help
+          fi
           test -s deploy/wechat-ui-daemon.service.in
       - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:

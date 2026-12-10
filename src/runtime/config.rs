@@ -8,6 +8,7 @@ pub struct Config {
     pub wechat_path: PathBuf,
     pub listen: SocketAddr,
     pub locale: String,
+    pub auth_required: bool,
 }
 
 impl Config {
@@ -17,6 +18,7 @@ impl Config {
             wechat_path: "/opt/wechat/wechat".into(),
             listen: "127.0.0.1:18700".parse().expect("constant address"),
             locale: "zh_CN.UTF-8".into(),
+            auth_required: false,
         };
         // 不采用“后一个键覆盖前一个”的规则，重复或未知配置直接拒绝，避免拼写错误
         // 和合并配置时的覆盖悄悄改变运行用户、客户端路径或会话语言。
@@ -35,6 +37,7 @@ impl Config {
                 "wechat_path" => config.wechat_path = value.into(),
                 "listen" => config.listen = value.parse().map_err(|_| invalid())?,
                 "locale" => config.locale = value.into(),
+                "auth" if value == "required" => config.auth_required = true,
                 _ => return Err(invalid()),
             }
         }
@@ -71,12 +74,19 @@ mod tests {
             "run_user=alice\nlock_path=/tmp/private.lock",
             "run_user=alice\nwechat_path=relative",
             "run_user=alice\nlisten=invalid",
+            "run_user=alice\nauth=off",
         ] {
             assert!(Config::parse(text).is_err(), "{text}");
         }
         let config = Config::parse("# comment\nrun_user = wechat-test\n").unwrap();
         assert_eq!(config.run_user, "wechat-test");
         assert_eq!(config.locale, "zh_CN.UTF-8");
+        assert!(!config.auth_required);
+        assert!(
+            Config::parse("run_user=wechat-test\nauth=required")
+                .unwrap()
+                .auth_required
+        );
         assert_eq!(
             Config::parse("run_user=wechat-test\nlocale=en_US.UTF-8")
                 .unwrap()

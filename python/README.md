@@ -10,7 +10,16 @@ python -m pip install ./python
 
 ## 登录、读取与发送
 
-先连接已启动的 daemon；默认地址为 `http://127.0.0.1:18700`。客户端在其他主机时，可按主 README 使用 SSH 转发。
+先连接已启动的 daemon，默认地址为 `http://127.0.0.1:18700`。远程客户端可以使用 SSH 转发，或者导入[启用 HTTPS](../README.md#启用远程-https)时生成的连接文件：
+
+```python
+from wechat_ui_client import WeChatClient
+
+with WeChatClient.from_config("client-connection.json") as client:
+    print(client.health())  # 使用管理员 Key 验证连接
+```
+
+连接文件包含 HTTPS 地址、CA 证书和 API Key。客户端使用文件中的 CA 验证服务器证书和地址，无需导入系统证书库。
 
 ```python
 from pathlib import Path

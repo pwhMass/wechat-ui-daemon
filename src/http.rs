@@ -13,6 +13,9 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 
+#[cfg(any(target_os = "linux", test))]
+pub(crate) mod auth;
+
 use crate::{
     draft::DraftRequest,
     error::ReadError,
@@ -260,25 +263,29 @@ impl IntoResponse for ReadError {
             | Self::X11Unavailable
             | Self::WorkerUnavailable => StatusCode::SERVICE_UNAVAILABLE,
         };
-        #[derive(Serialize)]
-        struct ErrorBody {
-            error: ErrorDetail,
-        }
-        #[derive(Serialize)]
-        struct ErrorDetail {
-            code: &'static str,
-            message: String,
-        }
-        (
-            status,
-            [(header::CACHE_CONTROL, "no-store")],
-            Json(ErrorBody {
-                error: ErrorDetail {
-                    code: self.code(),
-                    message: self.to_string(),
-                },
-            }),
-        )
-            .into_response()
+        error_response(status, self.code(), self.to_string())
     }
+}
+
+fn error_response(status: StatusCode, code: &'static str, message: impl Into<String>) -> Response {
+    #[derive(Serialize)]
+    struct ErrorBody {
+        error: ErrorDetail,
+    }
+    #[derive(Serialize)]
+    struct ErrorDetail {
+        code: &'static str,
+        message: String,
+    }
+    (
+        status,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(ErrorBody {
+            error: ErrorDetail {
+                code,
+                message: message.into(),
+            },
+        }),
+    )
+        .into_response()
 }

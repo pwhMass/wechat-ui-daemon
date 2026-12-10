@@ -20,6 +20,35 @@ class ClientTests(unittest.TestCase):
         self.addCleanup(client.close)
         return client
 
+    def test_connection_config_supplies_ca_and_bearer_key(self):
+        key = "a" * 64
+
+        def handler(request):
+            self.assertEqual(str(request.url), "https://example.test/health")
+            self.assertEqual(request.headers["authorization"], f"Bearer {key}")
+            return httpx.Response(200, json={"status": "ok"})
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "connection.json"
+            config = {"base_url": "https://example.test", "root_ca": "test-ca", "api_key": key}
+            path.write_text(json.dumps(config), encoding="utf-8")
+            transport = httpx.MockTransport(handler)
+            with (
+                patch("wechat_ui_client.client.ssl.create_default_context") as tls,
+                patch("wechat_ui_client.client.httpx.HTTPTransport", return_value=transport) as create,
+            ):
+                with WeChatClient.from_config(path) as client:
+                    self.assertEqual(client.health()["status"], "ok")
+                tls.assert_called_once_with(cadata="test-ca")
+                create.assert_called_once_with(verify=tls.return_value, retries=0, trust_env=False)
+
+        for invalid in ["http://example.test", "https://secret@example.test", "https://example.test/path"]:
+            with self.subTest(url=invalid), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "connection.json"
+                path.write_text(json.dumps({**config, "base_url": invalid}), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "HTTPS origin"):
+                    WeChatClient.from_config(path)
+
     def test_explicit_targets_preserve_chat_type_and_omit_absent_fields(self):
         for target, expected in [
             (Target.file_transfer(), {"kind": "file_transfer"}),

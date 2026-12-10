@@ -22,6 +22,13 @@ mod session;
 pub(super) async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let config = identity::load_config()?;
     let user = identity::fixed_user(&config)?;
+    let auth = if config.auth_required {
+        Some(http::auth::Keys::parse(&identity::read_config_file(
+            "/etc/wechat-ui-daemon/api-keys",
+        )?)?)
+    } else {
+        None
+    };
     let _lock = identity::machine_lock(&user)?;
     identity::check_runtime_dir(&user)?;
     // 先持有全机共享锁，再绑定端口和准备微信；换端口也不能绕过本服务的单实例约定。
@@ -57,9 +64,12 @@ pub(super) async fn run() -> Result<(), Box<dyn std::error::Error>> {
         mode: started.mode,
         wechat_pid: started.identity.pid,
     };
-    let app = crate::telemetry::http(
-        http::routes(started.ui).route("/v1/runtime", get(move || async move { Json(status) })),
-    );
+    let app =
+        http::routes(started.ui).route("/v1/runtime", get(move || async move { Json(status) }));
+    let app = crate::telemetry::http(match auth {
+        Some(keys) => keys.protect(app),
+        None => app,
+    });
     tracing::info!(address = %listener.local_addr()?, mode = started.mode, wechat_pid = started.identity.pid, "UI runtime ready; HTTP listening (login may still be required)");
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let mut server = std::pin::pin!(

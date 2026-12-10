@@ -13,3 +13,4 @@ __pycache__/
 /python/dist/
 /python/src/*.egg-info/
 /bench/targets.local.json
+client-connection.json
