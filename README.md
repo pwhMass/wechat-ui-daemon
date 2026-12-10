@@ -15,12 +15,13 @@
 
 ### 使用发布包
 
-在 [Releases](https://github.com/mrd2242/wechat-ui-daemon/releases) 下载同一版本的 Linux x86_64 压缩包和 `SHA256SUMS`，放在同一目录。发布包是在 Ubuntu 22.04 amd64 上构建的，包含预编译 daemon 和安装脚本。下面以 `v0.1.0` 为例。
+在 [Releases](https://github.com/mrd2242/wechat-ui-daemon/releases) 下载同一版本的 Linux x86_64 压缩包和 `SHA256SUMS`，放在同一目录。发布包是在 Ubuntu 22.04 amd64 上构建的，包含预编译 daemon 和安装脚本。将下面的版本号替换为你下载的版本。
 
 ```bash
+version=v0.2.0
 sha256sum --check SHA256SUMS
-tar -xzf wechat-ui-daemon-v0.1.0-linux-x86_64.tar.gz
-cd wechat-ui-daemon-v0.1.0-linux-x86_64
+tar -xzf "wechat-ui-daemon-${version}-linux-x86_64.tar.gz"
+cd "wechat-ui-daemon-${version}-linux-x86_64"
 sudo scripts/install-ubuntu-deps.sh --wechat-deb /path/to/WeChatLinux_x86_64.deb
 sudo scripts/install.sh --binary ./wechat-ui-daemon
 sudo systemctl start wechat-ui-daemon
