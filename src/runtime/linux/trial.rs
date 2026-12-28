@@ -53,6 +53,15 @@ pub(crate) fn active() -> bool {
     CLIENT.get().is_some()
 }
 
+fn live_link(
+    result: std::io::Result<std::path::PathBuf>,
+) -> Option<std::io::Result<std::path::PathBuf>> {
+    match result {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        other => Some(other),
+    }
+}
+
 pub(crate) fn check(target: &ConversationTarget) -> Result<(), ReadError> {
     let Some(&(pid, start)) = CLIENT.get() else {
         return Ok(());
@@ -68,7 +77,10 @@ pub(crate) fn check(target: &ConversationTarget) -> Result<(), ReadError> {
         identity::read_config_file("/etc/wechat-ui-daemon/trial-account").map_err(|_| denied)?;
     let paths: Vec<_> = fs::read_dir(format!("/proc/{pid}/fd"))
         .map_err(|_| denied)?
-        .map(|fd| fs::read_link(fd?.path()))
+        .filter_map(|fd| match fd {
+            Ok(fd) => live_link(fs::read_link(fd.path())),
+            Err(e) => Some(Err(e)),
+        })
         .collect::<std::io::Result<_>>()
         .map_err(|_| denied)?;
     if !matches(paths.iter().map(|p| p.as_path()), pin.trim()) {
@@ -80,6 +92,21 @@ pub(crate) fn check(target: &ConversationTarget) -> Result<(), ReadError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_disappeared_links_are_ignored() {
+        use std::io::ErrorKind;
+        assert!(live_link(Err(ErrorKind::NotFound.into())).is_none());
+        assert!(
+            live_link(Err(ErrorKind::PermissionDenied.into()))
+                .unwrap()
+                .is_err()
+        );
+        assert_eq!(
+            live_link(Ok("live".into())).unwrap().unwrap(),
+            Path::new("live")
+        );
+    }
+
     #[test]
     fn requires_live_unique_account() {
         let pin = hex::encode(Sha256::digest(b"wxid_test"));

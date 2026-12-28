@@ -32,6 +32,16 @@ pub(super) struct SearchRegion {
     pub(super) confirmed_target: Option<ConversationTarget>,
 }
 
+// A Features heading only vouches for the very next row. Unknown rows
+// consume that evidence, even if their names are not recognized headings.
+fn trial_row(after_features: &mut bool, name: &str, query: &str) -> Result<bool, ReadError> {
+    let direct = std::mem::replace(after_features, name == "功能");
+    if query != "文件传输助手" || name == "File Transfer" || (name == query && !direct) {
+        return Err(ReadError::AmbiguousTarget);
+    }
+    Ok(name == query)
+}
+
 impl SearchRegion {
     pub(super) fn requires_search(&self, target: &ConversationTarget) -> bool {
         // Equal titles do not identify the same chat across contact/group filters.
@@ -217,6 +227,9 @@ impl SearchAccess {
         &mut self,
         requested: &ConversationTarget,
     ) -> Result<(), ReadError> {
+        if self.english && crate::runtime::linux::trial::active() {
+            return Err(ReadError::ConversationChanged);
+        }
         self.check_search().await?;
         if !self.query_text().await?.is_empty() {
             return Err(ReadError::SearchNotEmpty);
@@ -355,12 +368,23 @@ impl SearchAccess {
         if children.len() > MAX_SEARCH_NODES {
             return Err(ReadError::IncompleteSnapshot);
         }
+        let trial = crate::runtime::linux::trial::active();
+        let mut after_features = false;
         let mut section = None;
         let mut matches = Vec::new();
         for child in &children {
             let name = object::read_name(&self.bus, child, "search_result")
                 .await
                 .map_err(|_| ReadError::IncompleteSnapshot)?;
+            if trial {
+                if matches!(search::heading(&name), Some(search::Section::Network)) {
+                    break;
+                }
+                if trial_row(&mut after_features, &name, query)? {
+                    matches.push(child);
+                }
+                continue;
+            }
             if let Some(h) = search::heading(&name) {
                 // A contact named exactly like a heading cannot safely be classified
                 // from Name alone. Do not guess or add geometry calls to every row.
@@ -373,14 +397,6 @@ impl SearchAccess {
                     break;
                 }
                 section = Some(h);
-            } else if name == query
-                && crate::runtime::linux::trial::active()
-                && matches!(
-                    section,
-                    Some(search::Section::Contacts | search::Section::Groups)
-                )
-            {
-                return Err(ReadError::AmbiguousTarget);
             } else if name == query && search::accepts(requested, section) {
                 matches.push(child);
             }
@@ -494,6 +510,19 @@ impl SearchAccess {
             if self.bus.is_closed() {
                 return Err(ReadError::ConversationChanged);
             }
+            if crate::runtime::linux::trial::active() {
+                if Instant::now() >= deadline {
+                    return Err(ReadError::ConversationNotOpened);
+                }
+                if tokio::time::timeout_at(deadline, Box::pin(self.find_popup()))
+                    .await
+                    .map_err(|_| ReadError::ConversationNotOpened)??
+                    .is_some()
+                {
+                    self.wake(deadline).await;
+                    continue;
+                }
+            }
             if let Some(editor) = &self.editor {
                 let name = tokio::time::timeout_at(
                     deadline,
@@ -605,5 +634,25 @@ mod tests {
         assert!(region.requires_search(&named(Some(ChatType::Group))));
         assert!(region.requires_search(&named(None)));
         assert!(!region.requires_search(&ConversationTarget::FileTransfer {}));
+    }
+}
+
+#[cfg(test)]
+mod trial_tests {
+    use super::*;
+    #[test]
+    fn only_immediate_localized_feature_is_accepted() {
+        let q = "文件传输助手";
+        let mut direct = false;
+        assert!(!trial_row(&mut direct, "功能", q).unwrap());
+        assert!(trial_row(&mut direct, q, q).unwrap());
+        assert!(trial_row(&mut direct, q, q).is_err());
+        for heading in ["最常使用", "Top Hits", "未知", "群聊", "公众号"] {
+            trial_row(&mut direct, "功能", q).unwrap();
+            trial_row(&mut direct, heading, q).unwrap();
+            assert!(trial_row(&mut direct, q, q).is_err());
+        }
+        assert!(trial_row(&mut direct, "File Transfer", q).is_err());
+        assert!(trial_row(&mut direct, "功能", "File Transfer").is_err());
     }
 }

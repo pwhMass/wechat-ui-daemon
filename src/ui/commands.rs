@@ -210,12 +210,12 @@ async fn x_action(config: &Backend, target: Target, action: XAction) -> Result<V
                                         return Err(ReadError::WindowChanged);
                                     }
                                     if let Some(pressed_at) = pressed_at {
-                                        if let Some(op) = &operation {
-                                            op.before(super::auth::Effect::Send)?;
-                                        }
                                         crate::runtime::linux::trial::check(
                                             &crate::wechat::ConversationTarget::FileTransfer {},
                                         )?;
+                                        if let Some(op) = &operation {
+                                            op.before(super::auth::Effect::Send)?;
+                                        }
                                         telemetry::send_click_attempted();
                                         let _ = pressed_at.set(Instant::now());
                                     }

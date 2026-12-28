@@ -73,6 +73,10 @@ pub(crate) fn is_sidebar(node: &crate::model::UiNode) -> bool {
 
 pub(crate) fn matches_title(target: &ConversationTarget, title: &str) -> bool {
     match target {
+        #[cfg(target_os = "linux")]
+        ConversationTarget::FileTransfer {} if crate::runtime::linux::trial::active() => {
+            title == "文件传输助手"
+        }
         ConversationTarget::FileTransfer {} => ["文件传输助手", "File Transfer"].contains(&title),
         ConversationTarget::Name { name, .. } => name == title,
     }
