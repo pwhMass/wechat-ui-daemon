@@ -329,6 +329,25 @@ class Desktop:
         )
         return self.editor()
 
+    def sessions(self):
+        # Sidebar labels include message previews. Export only matching titles.
+        left, top, _, _ = self.rect(self.main)
+        sidebar = one(
+            k
+            for k in self.find(self.main, "list")
+            if self.label(k) == "会话"
+            and self.rect(k)[:3] == (left + 61, top + 81, 240)
+        )
+        rows = self.children(sidebar)
+        names = [self.label(row).partition("\n")[0] for row in rows]
+        self.check()
+        require(rows == self.children(sidebar), "sidebar changed")
+        return [
+            name
+            for name in names
+            if name in (self.name, "文件传输助手") and names.count(name) == 1
+        ]
+
     def history(self, editor):
         # The main window has a separate conversation sidebar and chat list.
         def messages():
@@ -374,13 +393,40 @@ class Desktop:
         print("editor cleared; delivery unconfirmed")
 
 
+def read_only(request):
+    # Fixed operations only. Never pass reader input through the send dispatcher.
+    require(
+        isinstance(request, dict) and set(request) == {"operation", "contact"},
+        "invalid reader request",
+    )
+    operation, name = request["operation"], request["contact"]
+    require(
+        operation in ("status", "sessions", "messages")
+        and isinstance(name, str)
+        and name.isprintable()
+        and name,
+        "invalid reader request",
+    )
+    ui = Desktop(name)
+    if operation == "status":
+        return {"state": "verified"}
+    if operation == "sessions":
+        return {"names": ui.sessions()}
+    return ui.history(ui.select())
+
+
 def main():
     def timeout(*_):
         raise Refused("timeout; inspect desktop and history before retrying")
 
     signal.signal(signal.SIGALRM, timeout)
     signal.alarm(35)
-    action, name, body = json.loads(sys.stdin.buffer.read(65536))
+    request = json.loads(sys.stdin.buffer.read(65536))
+    if sys.argv[1:] == ["--reader"]:
+        print(json.dumps(read_only(request)))
+        return
+    require(sys.argv[1:] == ["--trusted"], "missing mode")
+    action, name, body = request
     require(
         action in ("check", "send", "history")
         and isinstance(name, str)

@@ -18,14 +18,29 @@ class CliTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 cli["read_body"](BytesIO(body))
 
-    def test_loaded_page(self):
-        data = {"items": [{"text": str(i)} for i in range(5)]}
-        page = cli["page"](data, 1, 2)
-        self.assertEqual([item["text"] for item in page["messages"]], ["3", "2"])
-        self.assertEqual(page["next_offset"], 3)
-        last = cli["page"](data, 3, 2)
-        self.assertIsNone(last["has_more"])
-        self.assertFalse(last["complete"])
+    # Page slicing now belongs to chat-reader. Its original regression
+    # test moved with it, and this checks the compatibility command.
+    @patch("subprocess.run")
+    def test_linux_forwarding(self, run):
+        self.args.source = "linux"
+        payload = dict(
+            ok=True,
+            account="sender",
+            source="linux",
+            scope="loaded_ui_rows",
+            complete=False,
+            conversation=dict(name="example", id="peer"),
+            messages=[{"text": "two"}],
+            next_offset=2,
+        )
+        run.return_value = SimpleNamespace(returncode=0, stdout=json.dumps(payload))
+        self.assertEqual(cli["history"](self.args, self.settings), payload)
+        self.assertIn("--linux", run.call_args.args[0])
+        run.assert_called_once()
+        payload["source"] = "windows"
+        run.return_value.stdout = json.dumps(payload)
+        with self.assertRaises(SystemExit):
+            cli["history"](self.args, self.settings)
 
     def setUp(self):
         self.args = SimpleNamespace(

@@ -44,6 +44,20 @@ class TrustedTests(unittest.TestCase):
         for values in [[], [1, 2]]:
             self.assertRaises(trusted.Refused, trusted.one, values)
 
+    @patch.object(trusted, "Desktop")
+    def test_read_only_requests(self, desktop):
+        for request in (
+            ["send", "person", "text"],
+            {"operation": "send", "contact": "person"},
+            {"operation": "messages", "contact": "person", "body": "text"},
+        ):
+            self.assertRaises(trusted.Refused, trusted.read_only, request)
+        desktop.assert_not_called()
+        for operation in ("status", "sessions", "messages"):
+            trusted.read_only(dict(operation=operation, contact="person"))
+        desktop.return_value.send.assert_not_called()
+        desktop.return_value.history.assert_called_once()
+
     def test_existing_draft(self):
         ui = Mock()
         ui.text.return_value = "unfinished"

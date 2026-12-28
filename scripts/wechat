@@ -72,6 +72,8 @@ def reader(args, settings):
         "--offset",
         str(args.offset),
     ]
+    if args.source == "linux":
+        cmd.insert(4, "--linux")
     for flag in ("since", "until"):
         if getattr(args, flag):
             cmd.extend(["--" + flag, getattr(args, flag)])
@@ -92,6 +94,14 @@ def reader(args, settings):
     expected = "filehelper" if args.name == FT else settings.get("contact_id")
     if not expected or data["conversation"]["id"] != expected:
         raise SystemExit("Different contact ID")
+    if args.source == "linux":
+        if (
+            data.get("source") != "linux"
+            or data.get("scope") != "loaded_ui_rows"
+            or data.get("complete") is not False
+        ):
+            raise SystemExit("Unexpected Linux reader response")
+        return data
     return {
         k: data.get(k)
         for k in (
@@ -107,18 +117,10 @@ def reader(args, settings):
 
 
 def history(args, settings):
-    if args.source == "chat-reader":
-        result = reader(args, settings)
-        scope = "local_database"
-    else:
-        if args.since or args.until:
-            raise SystemExit("Date filtering requires --source chat-reader")
-        if args.name == FT:
-            data = assistant("read")
-        else:
-            data = json.loads(trusted("history", args.name))
-        result = page(data, args.offset, args.limit)
-        scope = "loaded_ui_rows"
+    result = reader(args, settings)
+    if args.source == "linux":
+        return result
+    scope = "local_database"
     return dict(
         ok=True,
         source=args.source,
@@ -127,22 +129,6 @@ def history(args, settings):
         order="newest_first",
         offset=args.offset,
         **result,
-    )
-
-
-def page(data, offset, limit):
-    rows = list(reversed(data["items"]))
-    messages = rows[offset : offset + limit]
-    more = offset + len(messages) < len(rows)
-    return dict(
-        messages=messages,
-        count=len(messages),
-        complete=False,
-        has_more=True if more else None,
-        next_offset=offset + len(messages) if more else None,
-        loaded_count=len(rows),
-        limited=data.get("limited"),
-        captured_at_unix_ms=data.get("captured_at_unix_ms"),
     )
 
 
@@ -196,7 +182,9 @@ def main():
         command.add_argument("name", help="contact name or " + FT)
     command.add_argument("-n", "--limit", type=int, default=20)
     command.add_argument("--offset", type=int, default=0)
-    command.add_argument("--source", choices=["linux", "chat-reader"], default="linux")
+    command.add_argument(
+        "--source", choices=["linux", "windows", "chat-reader"], default="linux"
+    )
     command.add_argument("--since")
     command.add_argument("--until")
     args = parser.parse_args()

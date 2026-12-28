@@ -2,6 +2,7 @@
 
 Based on upstream 3beb0fc (only README changes since v0.2.0). See README for the restricted daemon interface.
 
+- History now delegates both sources to chat-reader. The WSL reader protocol admits only status, sidebar titles and verified message reads. The live repository and chat-reader commands returned identical three-row samples. Thirteen offline Python tests passed. No live sends in this change.
 - Repository CLI supports check, stdin-only send and JSON history. Linux UI and chat-reader are separate sources. Live checks covered both sources on the assistant and pinned contact, including a date/offset query. An earlier reader error cleared on retry. Twelve offline Python tests passed.
 - The local trusted-contact helper checks the profile ID, single-member panel and sender under the exclusive desktop lock. A live send and exact UI readback succeeded before final panel checks were tightened. The tightened path passed live history checks without sending again. This does not verify delivery. Unknown window layouts, changed pins and incomplete UI state require inspection.
 - The managed Xvfb desktop uses display :87. The Windows WPF viewer streams over WSL stdio and holds an exclusive lock. Automatic reads, sends, login inspection and intro cleanup respect the lock. Verified first frame on Windows, contention and release. Tested minimize/restore and ASCII input on a synthetic Xvfb desktop. Windows IME behavior remains unverified.
