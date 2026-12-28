@@ -18,10 +18,21 @@ use tokio::{
 mod identity;
 mod process;
 mod session;
+pub(crate) mod trial;
 
 pub(super) async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let config = identity::load_config()?;
     let user = identity::fixed_user(&config)?;
+    let addr = super::listen_address(&config)?;
+    if !config.auth_required
+        || !addr.ip().is_loopback()
+        || !process::candidates(user.uid)?.is_empty()
+    {
+        return Err(io::Error::other(
+            "trial requires authentication, loopback and a fresh managed client",
+        )
+        .into());
+    }
     let auth = if config.auth_required {
         Some(http::auth::Keys::parse(&identity::read_config_file(
             "/etc/wechat-ui-daemon/api-keys",
@@ -32,7 +43,7 @@ pub(super) async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let _lock = identity::machine_lock(&user)?;
     identity::check_runtime_dir(&user)?;
     // 先持有全机共享锁，再绑定端口和准备微信；换端口也不能绕过本服务的单实例约定。
-    let listener = TcpListener::bind(super::listen_address(&config)?).await?;
+    let listener = TcpListener::bind(addr).await?;
     // 即使重启后暂时没有文件上传，也要回收上一次留下的过期源文件。
     // 初始化失败只影响文件接口，不阻止文字、图片和登录管理。
     tokio::spawn(async {
@@ -59,13 +70,18 @@ pub(super) async fn run() -> Result<(), Box<dyn std::error::Error>> {
             return Ok(());
         }
     };
+    if started.mode != "managed" {
+        session.shutdown().await;
+        return Err(io::Error::other("trial cannot attach to external sessions").into());
+    }
+    trial::bind(started.identity.pid)?;
     let status = RuntimeStatus {
         state: "running",
         mode: started.mode,
         wechat_pid: started.identity.pid,
     };
-    let app =
-        http::routes(started.ui).route("/v1/runtime", get(move || async move { Json(status) }));
+    let app = http::trial_routes(started.ui)
+        .route("/v1/runtime", get(move || async move { Json(status) }));
     let app = crate::telemetry::http(match auth {
         Some(keys) => keys.protect(app),
         None => app,

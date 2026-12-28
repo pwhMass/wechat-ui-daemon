@@ -27,6 +27,8 @@ pub(in crate::ui) async fn send_message(
 ) -> Result<SendResult, ReadError> {
     telemetry::measure("send_message", async {
         // 在当前 worker 内直接复用流程，不能重新排队等待自己的草稿任务，否则会死锁或交错。
+        #[cfg(target_os = "linux")]
+        crate::runtime::linux::trial::check(&request.target)?;
         let mut prepared = prepare_send_draft(config, &request).await?;
         let mut observation = focus_draft_window(config, &mut prepared).await?;
         let (planned, regional) = capture_send_plan(config, &mut observation, &request).await?;
@@ -68,6 +70,8 @@ pub(in crate::ui) async fn send_message(
         let mut updates: Option<watch::Receiver<()>> = None;
 
         // 从这里开始只允许一次发送点击；点击回复不明时，直接回读确认。
+        #[cfg(target_os = "linux")]
+        crate::runtime::linux::trial::check(&request.target)?;
         let click_confirmed = match x_action(
             config,
             planned.button,

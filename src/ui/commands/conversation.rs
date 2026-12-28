@@ -18,7 +18,9 @@ pub(in crate::ui) async fn read_target(
     request: ReadRequest,
 ) -> Result<CurrentMessages, ReadError> {
     #[cfg(target_os = "linux")]
-    if config.reuse_index {
+    crate::runtime::linux::trial::check(&request.target)?;
+    #[cfg(target_os = "linux")]
+    if config.reuse_index && !crate::runtime::linux::trial::active() {
         let current = tokio::time::timeout(Duration::from_secs(15), async {
             config
                 .session

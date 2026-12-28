@@ -4,7 +4,7 @@
 use std::net::SocketAddr;
 
 #[cfg(target_os = "linux")]
-mod linux;
+pub(crate) mod linux;
 
 mod config;
 mod lock;

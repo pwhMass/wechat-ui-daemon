@@ -373,6 +373,14 @@ impl SearchAccess {
                     break;
                 }
                 section = Some(h);
+            } else if name == query
+                && crate::runtime::linux::trial::active()
+                && matches!(
+                    section,
+                    Some(search::Section::Contacts | search::Section::Groups)
+                )
+            {
+                return Err(ReadError::AmbiguousTarget);
             } else if name == query && search::accepts(requested, section) {
                 matches.push(child);
             }

@@ -32,6 +32,17 @@ pub fn router(ui: UiService) -> Router {
     crate::telemetry::http(routes(ui))
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn trial_routes(ui: UiService) -> Router {
+    Router::new()
+        .route("/health", get(health))
+        .route("/v1/messages/read", post(read_messages))
+        .route("/v1/messages/send", post(send_message))
+        .route("/v1/wechat/login/status", get(login_status))
+        .route("/v1/wechat/login/qr", get(login_qr))
+        .with_state(ui)
+}
+
 pub(crate) fn routes(ui: UiService) -> Router {
     Router::new()
         .route("/health", get(health))
@@ -152,6 +163,8 @@ async fn read_messages(
     request: Result<Json<wechat::ReadRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, ReadError> {
     let Json(request) = request.map_err(|_| ReadError::InvalidReadRequest)?;
+    #[cfg(target_os = "linux")]
+    crate::runtime::linux::trial::check(&request.target)?;
     let messages = ui.read_messages(request).await?;
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(messages)))
 }
@@ -179,6 +192,8 @@ async fn send_message(
     request: Result<Json<SendRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, ReadError> {
     let Json(request) = request.map_err(|_| ReadError::InvalidSendRequest)?;
+    #[cfg(target_os = "linux")]
+    crate::runtime::linux::trial::check(&request.target)?;
     let result = ui.send_message(request).await?;
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(result)))
 }

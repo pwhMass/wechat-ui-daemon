@@ -94,6 +94,10 @@ async fn write_draft_indexed(
     text: &str,
 ) -> Result<(accessibility::DraftAccess, bool), ReadError> {
     let access = tokio::time::timeout(Duration::from_secs(15), async {
+        if crate::runtime::linux::trial::active() {
+            // Do not reuse a lookalike chat title. Require a fresh Features result.
+            return Ok(None);
+        }
         config.session.lock().await.draft_target(target).await
     })
     .await
@@ -111,6 +115,7 @@ async fn write_draft_indexed(
         }
     };
     // Editing changes the editor region only; sending invalidates messages at the click.
+    crate::runtime::linux::trial::check(target)?;
     let acknowledged = match access.write(text).await {
         Ok(()) => true,
         Err(ReadError::DraftOutcomeUnknown) => false,
