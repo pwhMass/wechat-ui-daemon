@@ -28,7 +28,11 @@ pub(in crate::ui) async fn send_message(
     telemetry::measure("send_message", async {
         // 在当前 worker 内直接复用流程，不能重新排队等待自己的草稿任务，否则会死锁或交错。
         #[cfg(target_os = "linux")]
+        let _manual_guard = crate::runtime::linux::trial::automatic()?;
+        #[cfg(target_os = "linux")]
         crate::runtime::linux::trial::check(&request.target)?;
+        #[cfg(target_os = "linux")]
+        crate::runtime::linux::trial::reserve(&request.target, &request.text)?;
         let mut prepared = prepare_send_draft(config, &request).await?;
         let mut observation = focus_draft_window(config, &mut prepared).await?;
         let (planned, regional) = capture_send_plan(config, &mut observation, &request).await?;
@@ -76,6 +80,8 @@ pub(in crate::ui) async fn send_message(
             config,
             planned.button,
             XAction::SendClick {
+                #[cfg(target_os = "linux")]
+                request: Some((request.target.clone(), request.text.clone())),
                 #[cfg(target_os = "linux")]
                 pressed_at: pressed_at.clone(),
                 #[cfg(target_os = "linux")]
@@ -447,6 +453,7 @@ mod send_region_tests {
         );
         // 测试发送点击的缓存策略，不实际调用 X11 点击。
         XAction::SendClick {
+            request: None,
             pressed_at: Arc::new(OnceLock::new()),
             window: observation
                 .checked_window

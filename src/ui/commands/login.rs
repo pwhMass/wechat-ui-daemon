@@ -10,6 +10,8 @@ use crate::{
 };
 
 pub(in crate::ui) async fn read_qr(config: &Backend) -> Result<QrImage, ReadError> {
+    #[cfg(target_os = "linux")]
+    let _guard = crate::runtime::linux::trial::automatic()?;
     telemetry::measure("read_qr", async {
         let snapshot = capture(config).await?;
         let target = login::qr_target(&snapshot)?;
@@ -85,6 +87,8 @@ pub(in crate::ui) async fn start_login(
 pub(in crate::ui) async fn read_status(
     config: &Backend,
 ) -> Result<crate::login::LoginStatus, ReadError> {
+    #[cfg(target_os = "linux")]
+    let _guard = crate::runtime::linux::trial::automatic()?;
     if !config.reuse_index {
         return capture(config)
             .await

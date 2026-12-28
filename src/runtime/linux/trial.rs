@@ -62,12 +62,98 @@ fn live_link(
     }
 }
 
+// The viewer takes an exclusive lock before it exposes any interactive controls.
+pub(crate) fn automatic() -> Result<Option<fs::File>, ReadError> {
+    if !active() {
+        return Ok(None);
+    }
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let file = fs::File::options()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open("/run/lock/wechat-ui-manual.lock")
+        .map_err(|_| ReadError::Busy)?;
+    let m = file.metadata().map_err(|_| ReadError::Busy)?;
+    if !m.is_file()
+        || m.uid() != 0
+        || m.gid() != nix::unistd::Gid::effective().as_raw()
+        || m.mode() & 0o7777 != 0o640
+        || m.nlink() != 1
+    {
+        return Err(ReadError::Busy);
+    }
+    file.try_lock_shared().map_err(|_| ReadError::Busy)?;
+    Ok(Some(file))
+}
+
+fn permitted(rule: &str, pid: u32, start: u64, name: &str, text: Option<&str>) -> bool {
+    let parts: Vec<_> = rule.split_whitespace().collect();
+    parts.len() == 4
+        && parts[3] == start.to_string()
+        && parts[0] == pid.to_string()
+        && !["文件传输助手", "File Transfer"].contains(&name)
+        && parts[1] == hex::encode(Sha256::digest(name.as_bytes()))
+        && text.is_none_or(|s| parts[2] == hex::encode(Sha256::digest(s.as_bytes())))
+}
+
+fn allow_contact(
+    pid: u32,
+    target: &ConversationTarget,
+    text: Option<&str>,
+) -> Result<(), ReadError> {
+    let ConversationTarget::Name {
+        name,
+        chat_type: Some(crate::wechat::ChatType::Contact),
+    } = target
+    else {
+        return Err(ReadError::InvalidSendRequest);
+    };
+    let rule = identity::read_config_file("/etc/wechat-ui-daemon/trial-contact")
+        .map_err(|_| ReadError::InvalidSendRequest)?;
+    if !permitted(
+        &rule,
+        pid,
+        CLIENT.get().ok_or(ReadError::InvalidSendRequest)?.1,
+        name,
+        text,
+    ) {
+        return Err(ReadError::InvalidSendRequest);
+    }
+    Ok(())
+}
+
+pub(crate) fn before_click(
+    request: Option<&(ConversationTarget, String)>,
+) -> Result<(), ReadError> {
+    if let Some(&(pid, _)) = CLIENT.get() {
+        let (target, text) = request.ok_or(ReadError::InvalidSendRequest)?;
+        check(target)?;
+        if matches!(target, ConversationTarget::Name { .. }) {
+            allow_contact(pid, target, Some(text))?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn reserve(target: &ConversationTarget, text: &str) -> Result<(), ReadError> {
+    static USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if let Some(&(pid, _)) = CLIENT.get()
+        && matches!(target, ConversationTarget::Name { .. })
+    {
+        allow_contact(pid, target, Some(text))?;
+        if USED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return Err(ReadError::InvalidSendRequest);
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn check(target: &ConversationTarget) -> Result<(), ReadError> {
     let Some(&(pid, start)) = CLIENT.get() else {
         return Ok(());
     }; // library / offline tests
     if !matches!(target, ConversationTarget::FileTransfer {}) {
-        return Err(ReadError::InvalidSendRequest);
+        allow_contact(pid, target, None)?;
     }
     let denied = ReadError::LoginSessionChanged;
     if crate::linux_process::start_time(pid).ok() != Some(start) {
@@ -92,6 +178,21 @@ pub(crate) fn check(target: &ConversationTarget) -> Result<(), ReadError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn permit_matches_only_exact_process_name_and_body() {
+        let rule = format!(
+            "12 {} {} 42",
+            hex::encode(Sha256::digest(b"test")),
+            hex::encode(Sha256::digest(b"body"))
+        );
+        assert!(permitted(&rule, 12, 42, "test", Some("body")));
+        assert!(!permitted(&rule, 12, 43, "test", None));
+        assert!(!permitted(&rule, 13, 42, "test", None));
+        assert!(!permitted(&rule, 12, 42, "Test", None));
+        assert!(!permitted(&rule, 12, 42, "test", Some("other")));
+        assert!(!permitted("", 12, 42, "test", None));
+    }
+
     #[test]
     fn only_disappeared_links_are_ignored() {
         use std::io::ErrorKind;

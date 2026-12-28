@@ -95,6 +95,7 @@ impl Session {
         // -displayfd 让 Xvfb 自选空闲显示号；-noreset 避免暂时没有 X 客户端连接时
         // 重置服务器、丢失认证状态，导致后续微信或自动化工具无法连接。
         xvfb.args([
+            ":87", // Keep WSLg display :0 free for interactive applications.
             "-displayfd",
             "1",
             "-screen",

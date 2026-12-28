@@ -214,6 +214,7 @@ async fn send_media(
         config,
         button,
         XAction::SendClick {
+            request: None,
             pressed_at: pressed_at.clone(),
             window: Some((focused, revision)),
         },

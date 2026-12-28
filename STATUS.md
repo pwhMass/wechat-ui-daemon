@@ -2,9 +2,11 @@
 
 Based on upstream 3beb0fc (only README changes since v0.2.0). See README for the restricted daemon interface.
 
-- Trial searches require the Simplified Chinese feature immediately below its heading and wait for the popup to close. Missing transient descriptor links are tolerated, but a live matching session database is mandatory. Account checks precede recording draft and send effects.
-- During popup teardown, incomplete snapshots trigger observation only within the original five-second deadline. Other errors still stop the operation.
+- The managed Xvfb desktop uses display :87. The Windows WPF viewer streams over WSL stdio and holds an exclusive lock. Automatic reads, sends, login inspection and intro cleanup respect the lock. Verified first frame on Windows, contention and release. Tested minimize/restore and ASCII input on a synthetic Xvfb desktop. Windows IME behavior remains unverified.
+- Search is restricted to the first localized section at 1x scaling. The older build rejected repeated labels in history and web suggestions. The revised build checks section geometry and stops at the next verified heading. Named contacts additionally require a temporary process, start time, name and body permit. A contact attempt consumes the process allowance before drafting.
+- Rust 1.100.0, cargo test --locked --offline --all-targets -- --test-threads=1 yielded 116 passed, 0 failed and 4 ignored. Release build installed and checked against the running executable. Live sends on this revision await a fresh managed login.
+
+## Earlier trial
 
 - A managed Xvfb login and a single file-transfer text operation were checked on Ubuntu 24.04 with WeChat 4.1.13.29. The UI accepted the request and a fresh search returned one matching item. Delivery to a second device was not verified.
-- The final process-start, mixed-account and last-moment checks were built and tested offline after the initial daemon had started. A new managed login is needed to exercise the final build.
-- Rust 1.100.0, cargo test --locked --offline --all-targets -- --test-threads=1: 114 passed, 4 ignored. Rechecked 166 locked archives. Remaining OSV notices concern maintenance of zvariant, zvariant_derive and zbus_names. Follow the upstream AT-SPI migration to zbus 6.
+- Rechecked 166 locked archives. Remaining OSV notices concern maintenance of zvariant, zvariant_derive and zbus_names. Follow the upstream AT-SPI migration to zbus 6.

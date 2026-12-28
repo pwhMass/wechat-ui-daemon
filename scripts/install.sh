@@ -81,6 +81,7 @@ sed -e "s/@RUN_USER@/$run_user/g" -e "s/@RUN_GROUP@/$run_group/g" "$project_root
 chown root:root /etc/systemd/system/wechat-ui-daemon.service
 chmod 0644 /etc/systemd/system/wechat-ui-daemon.service
 printf 'f /run/lock/wechat-ui-daemon.lock 0660 root %s -\nd /run/wechat-ui-daemon 0700 %s %s -\n' "$run_group" "$run_user" "$run_group" > /etc/tmpfiles.d/wechat-ui-daemon.conf
+printf 'f /run/lock/wechat-ui-manual.lock 0640 root %s -\n' "$run_group" >> /etc/tmpfiles.d/wechat-ui-daemon.conf
 systemd-tmpfiles --create /etc/tmpfiles.d/wechat-ui-daemon.conf
 systemctl daemon-reload
 printf '%s\n' "Installed for fixed user: $run_user" 'Start: sudo systemctl start wechat-ui-daemon' 'Status: sudo journalctl -u wechat-ui-daemon -n 50' 'Optional boot startup: sudo systemctl enable wechat-ui-daemon'

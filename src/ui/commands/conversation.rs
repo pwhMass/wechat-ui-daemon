@@ -18,6 +18,8 @@ pub(in crate::ui) async fn read_target(
     request: ReadRequest,
 ) -> Result<CurrentMessages, ReadError> {
     #[cfg(target_os = "linux")]
+    let _manual_guard = crate::runtime::linux::trial::automatic()?;
+    #[cfg(target_os = "linux")]
     crate::runtime::linux::trial::check(&request.target)?;
     #[cfg(target_os = "linux")]
     if config.reuse_index && !crate::runtime::linux::trial::active() {

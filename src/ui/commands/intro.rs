@@ -15,6 +15,7 @@ pub(in crate::ui) async fn dismiss(
         return Ok(());
     }
     telemetry::measure("startup_intro", async {
+        let guard = crate::runtime::linux::trial::automatic()?;
         let (target, revision, bound) = {
             let mut session = config.session.lock().await;
             let Some((target, revision)) =
@@ -32,6 +33,7 @@ pub(in crate::ui) async fn dismiss(
         let signal = signal.clone();
         let context = telemetry::Context::current();
         tokio::task::spawn_blocking(move || {
+            let _guard = guard;
             context.sync_scope(|| {
                 x11::close_intro(&bound, &target, || {
                     if revision.topology_is_current() {

@@ -109,6 +109,8 @@ enum XAction {
     },
     SendClick {
         #[cfg(target_os = "linux")]
+        request: Option<(crate::wechat::ConversationTarget, String)>,
+        #[cfg(target_os = "linux")]
         pressed_at: Arc<OnceLock<Instant>>,
         #[cfg(target_os = "linux")]
         window: Option<(x11::FocusedWindow, WindowRevision)>,
@@ -192,9 +194,9 @@ async fn x_action(config: &Backend, target: Target, action: XAction) -> Result<V
                         XAction::Click | XAction::SendClick { .. } => {
                             // 文件传输助手实测文字发送可零延迟释放。导航和登录继续留 20 ms。
                             let (release_delay_ms, pressed_at, window) = match &action {
-                                XAction::SendClick { pressed_at, window } => {
-                                    (0, Some(pressed_at), window.as_ref())
-                                }
+                                XAction::SendClick {
+                                    pressed_at, window, ..
+                                } => (0, Some(pressed_at), window.as_ref()),
                                 _ => (20, None, None),
                             };
                             let result = x11::click(
@@ -210,9 +212,11 @@ async fn x_action(config: &Backend, target: Target, action: XAction) -> Result<V
                                         return Err(ReadError::WindowChanged);
                                     }
                                     if let Some(pressed_at) = pressed_at {
-                                        crate::runtime::linux::trial::check(
-                                            &crate::wechat::ConversationTarget::FileTransfer {},
-                                        )?;
+                                        if let XAction::SendClick { request, .. } = &action {
+                                            crate::runtime::linux::trial::before_click(
+                                                request.as_ref(),
+                                            )?;
+                                        }
                                         if let Some(op) = &operation {
                                             op.before(super::auth::Effect::Send)?;
                                         }

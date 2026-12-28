@@ -2,12 +2,30 @@
 
 ## 本分支的 Linux 隔离试验
 
-下文通用 API 属于上游。此分支的 Linux 服务程序专用于单账号文件传输助手试验，部署时应从本分支源码构建。不要使用上游预编译包替代，也不要运行公网 HTTPS 脚本。
+下文通用 API 属于上游。此分支的 Linux 服务程序专用于单账号受限文字试验，部署时应从本分支源码构建。不要使用上游预编译包替代，也不要运行公网 HTTPS 脚本。
 
-- 必须使用独立非 root 用户、新启动的托管桌面、回环监听和 `auth=required`。管理员密钥配置格式见下文。禁止附加现有客户端。仅开放健康检查、运行状态、登录状态、登录二维码、文件传输助手文字读发。首次扫码由本人在手机上确认。本分支不开放自动登录，重启后可能需要手动切换至扫码页。
+- 必须使用独立非 root 用户、新启动的托管桌面、回环监听和 `auth=required`。管理员密钥配置格式见下文。禁止附加现有客户端。仅开放健康检查、运行状态、登录状态、登录二维码、受限文字读发。首次扫码由本人在手机上确认。本分支不开放自动登录，重启后可能需要手动切换至扫码页。
 - 管理员需将预先核实的账号标识（`wxid_` 开头，去掉目录最后的下划线及四位十六进制后缀）的 UTF-8 字节计算 SHA-256，把小写十六进制摘要单独写入 `/etc/wechat-ui-daemon/trial-account`。文件由 root 持有，运行组只读。请勿将该文件、API 密钥、登录码或真实消息提交到 Git。
-- 服务按微信进程打开的数据库文件核对账号，要求存在会话库，并拒绝其他账号同时出现。只接受 `{"kind":"file_transfer"}`，仅支持简体中文界面。每次搜索只接受紧跟“功能”标题的文件传输助手，遇到同名歧义时停止。未识别的客户端布局会停止操作。此限制针对正式 daemon，不覆盖上游库、示例程序和独立诊断入口。
+- 服务按微信进程打开的数据库文件核对账号，要求存在会话库，并拒绝其他账号同时出现。默认只接受 `{"kind":"file_transfer"}`，仅支持简体中文界面。简体中文 1 倍缩放下，只接受首个分组标题（32 像素）下第一条精确结果（64 像素）。文件传输助手必须在“功能”下，临时联系人必须在“联系人”下。同组重复匹配会中止，后续聊天记录及搜索建议不会被选中。未识别的客户端布局会停止操作。此限制针对正式 daemon，不覆盖上游库、示例程序和独立诊断入口。
 - 登录检查与 GUI 操作无法原子完成。不要并行操作同一桌面。对发送结果有疑问时只回读，不自动重发。`accepted_by_ui` 和列表回读都不等于服务端送达证明。
+
+### Windows 手动操作 WSL 桌面
+
+本分支在独立 Xvfb `:87` 运行。安装脚本通过 systemd-tmpfiles 创建手动锁。已有部署请先在 WSL Ubuntu 中安装桌面依赖和脚本（运行用户及组均为 wechat-ui）。
+
+```bash
+sudo apt-get install python3-pil xdotool
+printf 'f /run/lock/wechat-ui-manual.lock 0640 root wechat-ui -\n' | sudo tee /etc/tmpfiles.d/wechat-ui-manual.conf
+sudo systemd-tmpfiles --create /etc/tmpfiles.d/wechat-ui-manual.conf
+sudo install -m755 scripts/open-desktop.sh /usr/local/bin/wechat-desktop
+sudo install -m644 scripts/wechat-desktop.py /usr/local/lib/wechat-desktop.py
+```
+
+在 Windows 上用 Windows PowerShell 5.1（STA）运行 `scripts/wechat-desktop.ps1`，脚本拷至 Windows 时请保留 UTF-8 BOM 以显示中文。查看器要求本机用户已有非交互 sudo 权限，发行版名称为 Ubuntu。图像和输入经本机 wsl.exe 标准流传递，不开启网络端口，不共享剪贴板。打开时恢复微信，若最小化可点顶部恢复按钮。关闭外层查看窗口后才会释放自动化锁。勿退出微信。鼠标、滚轮与基础按键可用，输入法兼容性需按系统验证。
+
+### 临时联系人测试
+
+仅当已独立核实联系人身份时，由管理员临时创建 `/etc/wechat-ui-daemon/trial-contact`（root 所有，运行组只读，0640）。一行用空格分隔微信 PID、精确显示名和正文各自的 UTF-8 SHA-256 小写十六进制摘要、该进程的 /proc stat 第 22 字段。目标需指定 `kind=name` 和 `chat_type=contact`。每次服务运行最多允许一次联系人发送尝试，写草稿前消耗机会。授权存在时允许读取该联系人，操作结束立即移除文件。显示名本身不能证明身份。请勿用此功能批量发送。
 
 ## 上游使用说明
 

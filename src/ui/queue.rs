@@ -147,6 +147,8 @@ fn finish<T>(reply: Reply<T>, result: Result<T, ReadError>, mut completion: Comp
 
 async fn refresh_login(config: &Backend) -> Result<(), ReadError> {
     #[cfg(target_os = "linux")]
+    let _guard = crate::runtime::linux::trial::automatic()?;
+    #[cfg(target_os = "linux")]
     {
         tokio::time::timeout(std::time::Duration::from_secs(15), async {
             config.session.lock().await.refresh_login().await

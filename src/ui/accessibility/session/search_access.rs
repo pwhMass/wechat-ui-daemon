@@ -32,6 +32,25 @@ pub(super) struct SearchRegion {
     pub(super) confirmed_target: Option<ConversationTarget>,
 }
 
+// Geometry is pinned to the supported 1x Linux client. A result named
+// like a heading must never truncate the duplicate scan.
+fn trial_boundary(index: usize, name: &str, height: i32) -> Result<bool, ReadError> {
+    match (index, height) {
+        (0, 32) | (1, 64) => Ok(false),
+        (0 | 1, _) => Err(ReadError::AmbiguousTarget),
+        (_, 32)
+            if matches!(
+                name,
+                "群聊" | "聊天记录" | "搜索网络结果" | "公众号" | "小程序"
+            ) =>
+        {
+            Ok(true)
+        }
+        _ if search::heading(name).is_some() => Err(ReadError::AmbiguousTarget),
+        _ => Ok(false),
+    }
+}
+
 // A Features heading only vouches for the very next row. Unknown rows
 // consume that evidence, even if their names are not recognized headings.
 fn trial_row(after_features: &mut bool, name: &str, query: &str) -> Result<bool, ReadError> {
@@ -380,17 +399,45 @@ impl SearchAccess {
         }
         let trial = crate::runtime::linux::trial::active();
         let mut after_features = false;
+        let mut after_contacts = false;
         let mut section = None;
         let mut matches = Vec::new();
-        for child in &children {
+        for (index, child) in children.iter().enumerate() {
             let name = object::read_name(&self.bus, child, "search_result")
                 .await
                 .map_err(|_| ReadError::IncompleteSnapshot)?;
             if trial {
-                if matches!(search::heading(&name), Some(search::Section::Network)) {
-                    break;
+                // Only the first local section is eligible. Later history and web
+                // suggestions can repeat the exact same label.
+                let expected = if matches!(requested, ConversationTarget::Name { .. }) {
+                    "联系人"
+                } else {
+                    "功能"
+                };
+                if index == 0 && name != expected {
+                    return Err(ReadError::AmbiguousTarget);
                 }
-                if trial_row(&mut after_features, &name, query)? {
+                if index <= 1 || search::heading(&name).is_some() {
+                    let height = object::read_screen_bounds(&self.bus, child, "search_target")
+                        .await
+                        .map_err(|_| ReadError::TargetNotVisible)?
+                        .height;
+                    if trial_boundary(index, &name, height)? {
+                        break;
+                    }
+                }
+                if index == 1 && name != query {
+                    return Err(ReadError::AmbiguousTarget);
+                }
+                if let ConversationTarget::Name { .. } = requested {
+                    let direct = std::mem::replace(&mut after_contacts, name == "联系人");
+                    if name.eq_ignore_ascii_case(query) {
+                        if !direct || name != query {
+                            return Err(ReadError::AmbiguousTarget);
+                        }
+                        matches.push(child);
+                    }
+                } else if trial_row(&mut after_features, &name, query)? {
                     matches.push(child);
                 }
                 continue;
@@ -662,6 +709,13 @@ mod trial_tests {
         }
     }
 
+    #[test]
+    fn history_boundary_must_be_a_real_heading() {
+        assert_eq!(trial_boundary(2, "聊天记录", 32), Ok(true));
+        assert!(trial_boundary(2, "聊天记录", 64).is_err());
+        assert!(trial_boundary(1, "result", 34).is_err());
+        assert!(trial_boundary(2, "联系人", 32).is_err());
+    }
     #[test]
     fn only_immediate_localized_feature_is_accepted() {
         let q = "文件传输助手";
