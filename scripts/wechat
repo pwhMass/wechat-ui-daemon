@@ -1,0 +1,235 @@
+#!/usr/bin/python3 -I
+"""WeChat CLI. History is JSON, newest first. Send reads text from stdin."""
+
+import argparse
+import json
+from pathlib import Path
+import subprocess
+import stat
+import sys
+import urllib.request
+import urllib.error
+
+CONFIG = Path.home() / ".config/wechat-ui-daemon"
+FT = "文件传输助手"
+
+
+def assistant(action, body="", limit=100):
+    header = (CONFIG / "admin.header").read_text().strip().split(":", 1)
+    data = {"target": {"kind": "file_transfer"}}
+    if action == "send":
+        data["text"] = body
+    else:
+        data["limit"] = limit
+    req = urllib.request.Request(
+        "http://127.0.0.1:18700/v1/messages/" + action,
+        json.dumps(data).encode(),
+        {header[0]: header[1].strip(), "Content-Type": "application/json"},
+    )
+
+    # Never forward a local admin header to a redirect destination or proxy.
+    class LocalOnly(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *args):
+            return None
+
+    client = urllib.request.build_opener(urllib.request.ProxyHandler({}), LocalOnly())
+    with client.open(req, timeout=40) as response:
+        result = json.load(response)
+    if result.get("chat") != FT:
+        raise SystemExit("Unexpected assistant conversation")
+    return result
+
+
+def trusted(action, name, body=""):
+    result = subprocess.run(
+        ["/usr/local/bin/wechat-desktop", "--trusted"],
+        input=json.dumps([action, name, body]).encode(),
+        stdout=subprocess.PIPE,
+    )
+    if result.returncode:
+        raise SystemExit("Desktop busy or request refused. Inspect before retrying.")
+    return result.stdout.decode()
+
+
+def reader(args, settings):
+    if args.name not in (settings.get("contact"), FT):
+        raise SystemExit("Contact not allowed")
+    script = Path(settings.get("reader_script", ""))
+    account = settings.get("reader_account")
+    if not account or not script.is_file():
+        raise SystemExit("Configure reader_account and install chat-reader first")
+    cmd = [
+        sys.executable,
+        "-B",
+        str(script),
+        "wechat",
+        "--account",
+        account,
+        "messages",
+        args.name,
+        "-n",
+        str(args.limit),
+        "--offset",
+        str(args.offset),
+    ]
+    for flag in ("since", "until"):
+        if getattr(args, flag):
+            cmd.extend(["--" + flag, getattr(args, flag)])
+    proc = subprocess.run(cmd, capture_output=True, timeout=45)
+    if proc.returncode:
+        raise SystemExit(
+            "chat-reader failed. No fallback to another account or source."
+        )
+    data = json.loads(proc.stdout)
+    if (
+        not data.get("ok")
+        or data.get("account") != account
+        or data["conversation"]["name"].casefold() != args.name.casefold()
+    ):
+        raise SystemExit(
+            "chat-reader did not confirm the requested account and contact"
+        )
+    expected = "filehelper" if args.name == FT else settings.get("contact_id")
+    if not expected or data["conversation"]["id"] != expected:
+        raise SystemExit("Different contact ID")
+    return {
+        k: data.get(k)
+        for k in (
+            "account",
+            "messages",
+            "count",
+            "complete",
+            "coverage",
+            "has_more",
+            "next_offset",
+        )
+    }
+
+
+def history(args, settings):
+    if args.source == "chat-reader":
+        result = reader(args, settings)
+        scope = "local_database"
+    else:
+        if args.since or args.until:
+            raise SystemExit("Date filtering requires --source chat-reader")
+        if args.name == FT:
+            data = assistant("read")
+        else:
+            data = json.loads(trusted("history", args.name))
+        result = page(data, args.offset, args.limit)
+        scope = "loaded_ui_rows"
+    return dict(
+        ok=True,
+        source=args.source,
+        conversation={"name": args.name},
+        scope=scope,
+        order="newest_first",
+        offset=args.offset,
+        **result,
+    )
+
+
+def page(data, offset, limit):
+    rows = list(reversed(data["items"]))
+    messages = rows[offset : offset + limit]
+    more = offset + len(messages) < len(rows)
+    return dict(
+        messages=messages,
+        count=len(messages),
+        complete=False,
+        has_more=True if more else None,
+        next_offset=offset + len(messages) if more else None,
+        loaded_count=len(rows),
+        limited=data.get("limited"),
+        captured_at_unix_ms=data.get("captured_at_unix_ms"),
+    )
+
+
+def settings_for_reader():
+    directory = Path("/etc/wechat-ui-daemon")
+    config = directory / "history.json"
+    if not config.exists():
+        return {}
+    meta = config.lstat()
+    if (
+        not stat.S_ISREG(meta.st_mode)
+        or meta.st_uid
+        or meta.st_mode & 0o027
+        or directory.stat().st_uid
+        or directory.stat().st_mode & 0o022
+    ):
+        raise SystemExit("Unsafe reader settings")
+    settings = json.loads(config.read_text())
+    if settings.get("pin_versions") != [
+        (directory / k).stat().st_ctime_ns for k in ("trial-account", "trusted-contact")
+    ]:
+        raise SystemExit("Account or contact pin changed. Revalidate reader settings.")
+    return settings
+
+
+def read_body(stream):
+    raw = stream.read(16385)
+    if len(raw) > 16384:
+        raise SystemExit("Message too long")
+    body = raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+    if (
+        not body.strip()
+        or len(body) > 4096
+        or any(ord(c) < 32 and c not in "\n\t" for c in body)
+    ):
+        raise SystemExit(
+            "Expected 1..4096 characters with no unsupported control codes"
+        )
+    return body
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="action", required=True)
+    for action, help_text in (
+        ("check", "verify sender and recipient"),
+        ("send", "send stdin once"),
+        ("history", "read recent messages as JSON"),
+    ):
+        command = commands.add_parser(action, help=help_text)
+        command.add_argument("name", help="contact name or " + FT)
+    command.add_argument("-n", "--limit", type=int, default=20)
+    command.add_argument("--offset", type=int, default=0)
+    command.add_argument("--source", choices=["linux", "chat-reader"], default="linux")
+    command.add_argument("--since")
+    command.add_argument("--until")
+    args = parser.parse_args()
+    settings = settings_for_reader()
+    if args.name.casefold() == settings.get("contact", "").casefold():
+        args.name = settings["contact"]
+    if not args.name.strip() or args.name.startswith("-"):
+        parser.error("Invalid name")
+    if args.action == "history":
+        if not 1 <= args.limit <= 100 or args.offset < 0:
+            parser.error("limit 1..100, offset >= 0")
+        print(json.dumps(history(args, settings), ensure_ascii=False))
+        return
+    body = ""
+    if args.action == "send":
+        if sys.stdin.isatty():
+            parser.error("Pipe the message on stdin")
+        body = read_body(sys.stdin.buffer)
+    if args.name == FT:
+        result = assistant("send", body) if body else assistant("read", limit=1)
+        print(result.get("state", "verified file transfer"))
+    else:
+        print(trusted(args.action, args.name, body), end="")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except urllib.error.HTTPError as error:
+        raise SystemExit(
+            f"Local daemon HTTP {error.code}. Inspect before retrying."
+        ) from None
+    except (OSError, ValueError, KeyError, subprocess.TimeoutExpired):
+        raise SystemExit(
+            "Local data unavailable or invalid. Inspect before retrying."
+        ) from None

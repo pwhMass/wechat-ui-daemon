@@ -1,0 +1,114 @@
+"""Offline CLI tests with synthetic chat data only."""
+
+from io import BytesIO
+import json
+from pathlib import Path
+import runpy
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+cli = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/wechat"))
+
+
+class CliTests(unittest.TestCase):
+    def test_crlf_and_limits(self):
+        self.assertEqual(cli["read_body"](BytesIO(b"a\r\nb")), "a\nb")
+        for body in (b"a\0", b" ", b"a\r\n" * 2049, b"\r\n" * 8193, b"z" * 4097):
+            with self.assertRaises(SystemExit):
+                cli["read_body"](BytesIO(body))
+
+    def test_loaded_page(self):
+        data = {"items": [{"text": str(i)} for i in range(5)]}
+        page = cli["page"](data, 1, 2)
+        self.assertEqual([item["text"] for item in page["messages"]], ["3", "2"])
+        self.assertEqual(page["next_offset"], 3)
+        last = cli["page"](data, 3, 2)
+        self.assertIsNone(last["has_more"])
+        self.assertFalse(last["complete"])
+
+    def setUp(self):
+        self.args = SimpleNamespace(
+            name="example",
+            source="chat-reader",
+            limit=3,
+            offset=1,
+            since=None,
+            until=None,
+        )
+        self.settings = dict(
+            reader_script=__file__,
+            reader_account="sender",
+            contact="example",
+            contact_id="peer",
+        )
+
+    @patch("subprocess.run")
+    def test_unlisted(self, run):
+        self.args.name = "unlisted"
+        with self.assertRaises(SystemExit):
+            cli["reader"](self.args, self.settings)
+        run.assert_not_called()
+
+    @patch("subprocess.run")
+    def test_wrong_identity(self, run):
+        for account, contact in [("other", "peer"), ("sender", "other")]:
+            run.return_value = SimpleNamespace(
+                returncode=0,
+                stdout=json.dumps(
+                    dict(
+                        ok=True,
+                        account=account,
+                        conversation=dict(name="example", id=contact),
+                    )
+                ),
+            )
+            with self.assertRaises(SystemExit):
+                cli["reader"](self.args, self.settings)
+        self.args.name = cli["FT"]
+        run.return_value = SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps(
+                dict(
+                    ok=True,
+                    account="sender",
+                    conversation=dict(name=cli["FT"], id="other"),
+                )
+            ),
+        )
+        with self.assertRaises(SystemExit):
+            cli["reader"](self.args, self.settings)
+
+    @patch("subprocess.run")
+    def test_read_only_adapter(self, run):
+        run.return_value = SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps(
+                dict(
+                    ok=True,
+                    account="sender",
+                    conversation=dict(name="example", id="peer"),
+                    messages=[],
+                    count=0,
+                )
+            ),
+        )
+        out = cli["history"](self.args, self.settings)
+        self.assertEqual(out["source"], "chat-reader")
+        self.assertEqual(out["count"], 0)
+        self.assertEqual(
+            run.call_args.args[0][-6:],
+            ["messages", "example", "-n", "3", "--offset", "1"],
+        )
+        run.assert_called_once()
+
+    @patch("subprocess.run")
+    def test_no_fallback(self, run):
+        run.return_value = SimpleNamespace(returncode=1)
+        with self.assertRaises(SystemExit):
+            cli["history"](self.args, self.settings)
+        run.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()

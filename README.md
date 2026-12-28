@@ -9,16 +9,35 @@
 - 服务按微信进程打开的数据库文件核对账号，要求存在会话库，并拒绝其他账号同时出现。默认只接受 `{"kind":"file_transfer"}`，仅支持简体中文界面。简体中文 1 倍缩放下，只接受首个分组标题（32 像素）下第一条精确结果（64 像素）。文件传输助手必须在“功能”下，临时联系人必须在“联系人”下。同组重复匹配会中止，后续聊天记录及搜索建议不会被选中。未识别的客户端布局会停止操作。此限制针对正式 daemon，不覆盖上游库、示例程序和独立诊断入口。
 - 登录检查与 GUI 操作无法原子完成。不要并行操作同一桌面。对发送结果有疑问时只回读，不自动重发。`accepted_by_ui` 和列表回读都不等于服务端送达证明。
 
+### 仓库命令行工具
+
+在仓库根目录运行 `scripts/wechat --help`。所有示例都用文件传输助手，已绑定的单聊使用相同命令，把会话名替换成实际显示名。只有 `send` 会发送文字，正文从标准输入读取，保留尾部换行，最多 4096 个字符。
+
+```bash
+scripts/wechat check 文件传输助手
+scripts/wechat history 文件传输助手 -n 10
+scripts/wechat history 文件传输助手 --source chat-reader --offset 10 -n 10
+printf '%s' '本机测试' | scripts/wechat send 文件传输助手
+```
+
+- `history` 返回 JSON，按新到旧排列。默认 `--source linux` 读取当前微信加载的最多 100 行，含时间分隔行，可能切换会话并改变未读状态。不会向上滚动。结果标明 `complete=false`。翻页时 UI 可能变化，`next_offset=null` 仅表示本次加载范围内没有更多行。
+- `--source chat-reader` 调用已配置的本地只读程序，支持 `--since YYYY-MM-DD`、`--until YYYY-MM-DD`，保留原始覆盖范围及分页信息。仅查询已核实的账号和会话 ID。两种来源同步进度不同，命令不合并、不静默回退。每页 1 到 100 条，默认 20 条。
+- 文件传输助手走本机 daemon，使用当前用户 `~/.config/wechat-ui-daemon/admin.header` 中的请求头。长期授权的单聊走独立桌面助手，与手动查看器互斥。它核对运行账号、联系人搜索分组、单人信息面板、资料页微信号，拒绝覆盖草稿。只适配已验证的简体中文 Linux 微信及 917×667 主窗口。操作中断后先检查窗口、草稿和历史，禁止盲目重发。编辑器清空不能证明对方收到了消息。
+- 本机管理员需先独立核实账号和联系人。将发送账号标识、联系人精确显示名、资料页微信号分别按 UTF-8 计算 SHA-256，三个小写十六进制摘要按顺序以空格分隔，存入 `/etc/wechat-ui-daemon/trusted-contact`，root 所有、运行组只读、0640。此授权跨进程有效，删除该文件即可停用长期单聊入口。原有 HTTP 单次试验授权独立管理。
+- 可选的 `/etc/wechat-ui-daemon/history.json` 由 root 持有，操作用户所属组只读，0640。字段 `reader_script` 指向本机 chat-reader Python 入口，`reader_account` 为核实过与发送账号一致的读取账号，`contact` 和 `contact_id` 为精确显示名和对应会话 ID，`pin_versions` 依次记录 trial-account 与 trusted-contact 的 `stat().st_ctime_ns` 整数。绑定文件变化须重新核实。所有运行配置和历史输出仅留本机。
+- 离线测试运行 `/usr/bin/python3 -IB -m unittest discover -s tests -p 'test_*.py'`。安装桌面助手见下一节。
+
 ### Windows 手动操作 WSL 桌面
 
 本分支在独立 Xvfb `:87` 运行。安装脚本通过 systemd-tmpfiles 创建手动锁。已有部署请先在 WSL Ubuntu 中安装桌面依赖和脚本（运行用户及组均为 wechat-ui）。
 
 ```bash
-sudo apt-get install python3-pil xdotool
+sudo apt-get install python3-pil python3-dbus xdotool x11-utils
 printf 'f /run/lock/wechat-ui-manual.lock 0640 root wechat-ui -\n' | sudo tee /etc/tmpfiles.d/wechat-ui-manual.conf
 sudo systemd-tmpfiles --create /etc/tmpfiles.d/wechat-ui-manual.conf
 sudo install -m755 scripts/open-desktop.sh /usr/local/bin/wechat-desktop
 sudo install -m644 scripts/wechat-desktop.py /usr/local/lib/wechat-desktop.py
+sudo install -m644 scripts/wechat-trusted.py /usr/local/lib/wechat-trusted.py
 ```
 
 在 Windows 上用 Windows PowerShell 5.1（STA）运行 `scripts/wechat-desktop.ps1`，脚本拷至 Windows 时请保留 UTF-8 BOM 以显示中文。查看器要求本机用户已有非交互 sudo 权限，发行版名称为 Ubuntu。图像和输入经本机 wsl.exe 标准流传递，不开启网络端口，不共享剪贴板。打开时恢复微信，若最小化可点顶部恢复按钮。关闭外层查看窗口后才会释放自动化锁。勿退出微信。鼠标、滚轮与基础按键可用，输入法兼容性需按系统验证。
