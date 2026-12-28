@@ -2,6 +2,7 @@
 
 Based on upstream 3beb0fc (only README changes since v0.2.0). See README for the restricted daemon interface.
 
+- Single-use group grants bind the account, exact title, sorted member labels, message and expiry. One live UI readback matched exactly once. The grant was removed. Delivery to other devices remains unverified. The final marker and same-name safeguards were tested offline.
 - History now delegates both sources to chat-reader. The WSL reader protocol admits only status, sidebar titles and verified message reads. The live repository and chat-reader commands returned identical three-row samples. Thirteen offline Python tests passed. No live sends in this change.
 - Repository CLI supports check, stdin-only send and JSON history. Linux UI and chat-reader are separate sources. Live checks covered both sources on the assistant and pinned contact, including a date/offset query. An earlier reader error cleared on retry. Twelve offline Python tests passed.
 - The local trusted-contact helper checks the profile ID, single-member panel and sender under the exclusive desktop lock. A live send and exact UI readback succeeded before final panel checks were tightened. The tightened path passed live history checks without sending again. This does not verify delivery. Unknown window layouts, changed pins and incomplete UI state require inspection.

@@ -53,6 +53,12 @@ sudo install -m644 scripts/wechat-trusted.py /usr/local/lib/wechat-trusted.py
 
 在 Windows 上用 Windows PowerShell 5.1（STA）运行 `scripts/wechat-desktop.ps1`，脚本拷至 Windows 时请保留 UTF-8 BOM 以显示中文。查看器要求本机用户已有非交互 sudo 权限，发行版名称为 Ubuntu。图像和输入经本机 wsl.exe 标准流传递，不开启网络端口，不共享剪贴板。打开时恢复微信，若最小化可点顶部恢复按钮。关闭外层查看窗口后才会释放自动化锁。勿退出微信。鼠标、滚轮与基础按键可用，输入法兼容性需按系统验证。
 
+### 一次性群聊发送
+
+仅适用于本机已核验的一个群和一条固定正文。管理员在 `/etc/wechat-ui-daemon/group-once` 写入一行，由 root 持有、运行组只读（0640）。依次为空格分隔的发送账号摘要、群名摘要、成员列表摘要、正文摘要、人数和到期 Unix 秒。摘要使用 UTF-8 SHA-256 小写十六进制，成员以界面显示名排序后用 Python `json.dumps(sorted(names), ensure_ascii=True)` 序列化。成员显示名不能替代微信内部唯一 ID。群名、名单或缩放布局改变都应重新核验。配置和群成员信息不得提交。
+
+`scripts/wechat check` 加群名执行预检，`send` 从标准输入接受精确正文。预检与发送均要求群聊分组的唯一结果、群标题人数和成员摘要一致。写草稿前独占创建一次性标志，失败后也不自动重发。只回读检查当前正文，不对外开放群历史。完成后移除临时配置。不要为重试清除标志。
+
 ### 临时联系人测试
 
 仅当已独立核实联系人身份时，由管理员临时创建 `/etc/wechat-ui-daemon/trial-contact`（root 所有，运行组只读，0640）。一行用空格分隔微信 PID、精确显示名和正文各自的 UTF-8 SHA-256 小写十六进制摘要、该进程的 /proc stat 第 22 字段。目标需指定 `kind=name` 和 `chat_type=contact`。每次服务运行最多允许一次联系人发送尝试，写草稿前消耗机会。授权存在时允许读取该联系人，操作结束立即移除文件。显示名本身不能证明身份。请勿用此功能批量发送。

@@ -3,6 +3,7 @@
 import importlib.util
 from pathlib import Path
 import unittest
+import tempfile
 from unittest.mock import Mock, patch
 
 spec = importlib.util.spec_from_file_location(
@@ -57,6 +58,79 @@ class TrustedTests(unittest.TestCase):
             trusted.read_only(dict(operation=operation, contact="person"))
         desktop.return_value.send.assert_not_called()
         desktop.return_value.history.assert_called_once()
+
+    def test_group_rule_expiry_and_target(self):
+        sender, name, members, body = map(
+            trusted.digest, ("sender", "team", "members", "text")
+        )
+        rule = " ".join([sender, name, members, body, "3", "1234"])
+        with (
+            patch.object(
+                trusted,
+                "config",
+                side_effect=lambda k: sender if k == "trial-account" else rule,
+            ),
+            patch("time.time", return_value=1200) as now,
+        ):
+            self.assertEqual(trusted.group_rule("team")[3], body)
+            self.assertRaises(trusted.Refused, trusted.group_rule, "Team")
+            now.return_value = 1234
+            self.assertRaises(trusted.Refused, trusted.group_rule, "team")
+
+    def test_group_attempt_consumed_even_if_uncertain(self):
+        ui = trusted.GroupDesktop.__new__(trusted.GroupDesktop)
+        ui.pins = ["", "", "", trusted.digest("text")]
+        ui.check = Mock()
+        ui.editor = Mock(return_value="editor")
+        ui.text = Mock(return_value="")
+        ui.history = Mock(return_value={"items": []})
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(
+                trusted.Desktop, "send", side_effect=trusted.Refused("unknown")
+            ) as send,
+        ):
+            ui.marker = Mock(return_value=Path(directory) / "used")
+            self.assertRaises(trusted.Refused, ui.send, "editor", "wrong")
+            self.assertFalse(ui.marker().exists())
+            ui.history.return_value = {"items": [{"text": "text"}]}
+            self.assertRaises(trusted.Refused, ui.send, "editor", "text")
+            self.assertFalse(ui.marker().exists())
+            ui.history.return_value = {"items": []}
+            self.assertRaises(trusted.Refused, ui.send, "editor", "text")
+            self.assertTrue(ui.marker().exists())
+            self.assertRaises(trusted.Refused, ui.send, "editor", "text")
+            send.assert_called_once()
+
+    def test_deadline_change_keeps_marker(self):
+        ui = trusted.GroupDesktop.__new__(trusted.GroupDesktop)
+        ui.pins = ["sender", "name", "members", "body", "4", "123"]
+        with patch.object(
+            Path,
+            "lstat",
+            return_value=Mock(st_uid=trusted.os.geteuid(), st_mode=0o40700),
+        ):
+            before = ui.marker()
+            ui.pins[-1] = "456"
+            self.assertEqual(before, ui.marker())
+
+    @patch.object(trusted.signal, "alarm")
+    @patch.object(trusted.signal, "signal")
+    def test_refuse_same_named_direct_chat(self, *_):
+        name = trusted.digest("example")
+        with (
+            patch.object(
+                trusted,
+                "config",
+                return_value=" ".join(["sender", name, "a", "b", "4", "123"]),
+            ),
+            patch.object(trusted.sys, "argv", ["helper", "--trusted"]),
+            patch.object(trusted.sys, "stdin") as stream,
+            patch.object(trusted, "Desktop") as desktop,
+        ):
+            stream.buffer.read.return_value = b'["check","example",""]'
+            self.assertRaises(trusted.Refused, trusted.main)
+            desktop.assert_not_called()
 
     def test_existing_draft(self):
         ui = Mock()

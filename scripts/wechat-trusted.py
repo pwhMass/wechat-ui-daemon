@@ -1,4 +1,4 @@
-"""Pinned direct chat only. Run under the managed desktop's exclusive lock."""
+"""Pinned direct chat or a single authorized group delivery. Run under the managed desktop's exclusive lock."""
 
 import hashlib
 import json
@@ -95,12 +95,15 @@ def xdo(*args):
 
 
 class Desktop:
+    heading = "联系人"
+    authorization = staticmethod(pinned)
+
     def __init__(self, name):
         self.name = name
         self.pid = os.environ["CLIENT_PID"]
         self.proc = Path("/proc", self.pid)
         self.start = self.started()
-        self.pins = pinned(name)
+        self.pins = self.authorization(name)
         self.check()
         env = dict(
             e.split(b"=", 1)
@@ -139,7 +142,7 @@ class Desktop:
 
     def check(self):
         require(
-            self.started() == self.start and pinned(self.name) == self.pins,
+            self.started() == self.start and self.authorization(self.name) == self.pins,
             "client or authorization changed",
         )
         check_account(self.pid, self.pins)
@@ -252,7 +255,7 @@ class Desktop:
         require(list(self.children(self.app)) == [self.main], "unexpected window")
         return self.control("text", self.name)
 
-    def select(self):
+    def open_search(self):
         search = self.control("text", "搜索")
         require(not self.text(search), "search not empty")
         self.foreground()
@@ -273,13 +276,27 @@ class Desktop:
         rows = self.children(results)
         require(
             len(rows) >= 2
-            and self.label(rows[0]) == "联系人"
+            and self.label(rows[0]) == self.heading
             and self.rect(rows[0])[3] == 32
             and self.rect(rows[1])[3] == 64,
-            "not a direct chat",
+            "unexpected chat type",
         )
+        if self.heading == "群聊":
+            require(
+                len(rows) == 2 or self.rect(rows[2])[3] == 32, "ambiguous group results"
+            )
+            require(
+                sum(
+                    self.label(row) == "群聊" and self.rect(row)[3] == 32
+                    for row in rows
+                )
+                == 1,
+                "duplicate group section",
+            )
         for row in rows[2:]:
             if self.rect(row)[3] == 32:
+                if self.heading == "群聊":
+                    break
                 require(
                     self.label(row)
                     in ("群聊", "聊天记录", "公众号", "小程序", "搜索网络结果", "功能"),
@@ -296,6 +313,9 @@ class Desktop:
             "results changed",
         )
         self.click(rows[1], True)
+
+    def select(self):
+        self.open_search()
         self.editor()
         if not list(self.find(self.main, "push button", "添加")):
             self.click(self.control("push button", "聊天信息"))
@@ -393,6 +413,101 @@ class Desktop:
         print("editor cleared; delivery unconfirmed")
 
 
+def group_rule(name):
+    fields = config("group-once").split()
+    require(
+        len(fields) == 6
+        and all(re.fullmatch("[0-9a-f]{64}", v) for v in fields[:4])
+        and fields[:2] == [config("trial-account"), digest(name)]
+        and fields[4].isdigit()
+        and 2 <= int(fields[4]) <= 500
+        and fields[5].isdigit()
+        and time.time() < int(fields[5]),
+        "group grant missing, mismatched or expired",
+    )
+    return fields
+
+
+class GroupDesktop(Desktop):
+    heading = "群聊"
+    authorization = staticmethod(group_rule)
+
+    def editor(self):
+        editor = super().editor()
+        title = self.name + "(" + self.pins[4] + ")"
+        label = self.control("label", title)
+        x, y, _, _ = self.rect(self.main)
+        require(self.rect(label)[:2] == (x + 317, y + 46), "group title changed")
+        return editor
+
+    def select(self):
+        self.open_search()
+        editor = self.editor()
+        self.click(self.control("push button", "聊天信息"))
+        x, y, _, _ = self.rect(self.main)
+        panel = one(
+            k
+            for k in self.find(self.main, "list")
+            if self.rect(k) == (x + 629, y + 129, 250, 510)
+        )
+        rows = self.children(panel)
+        require(
+            len(rows) == int(self.pins[4]) + 1 and self.label(rows[-1]) == "添加",
+            "group size changed",
+        )
+        members = sorted(self.label(k) for k in rows[:-1])
+        require(
+            all(members)
+            and digest(json.dumps(members, ensure_ascii=True)) == self.pins[2]
+            and self.children(panel) == rows,
+            "group members changed",
+        )
+        self.click(self.control("push button", "聊天信息"))
+        require(
+            self.editor() == editor and not self.text(editor),
+            "group draft or editor changed",
+        )
+        return editor
+
+    def marker(self):
+        directory = Path("/var/lib/wechat-ui-daemon")
+        meta = directory.lstat()
+        require(
+            stat.S_ISDIR(meta.st_mode)
+            and meta.st_uid == os.geteuid()
+            and not meta.st_mode & 0o077,
+            "unsafe group marker directory",
+        )
+        # Renewing the deadline must not authorize a second attempt.
+        return directory / (".group-used-" + digest(" ".join(self.pins[:-1])))
+
+    def send(self, editor, body):
+        self.check()
+        require(digest(body) == self.pins[3], "message not authorized")
+        require(
+            not any(r["text"] == body for r in self.history(editor)["items"]),
+            "already visible",
+        )
+        require(
+            self.editor() == editor and not self.text(editor), "existing group draft"
+        )
+        # Consume before drafting. Never retry automatically, even after a crash.
+        try:
+            fd = os.open(
+                self.marker(),
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                0o600,
+            )
+        except FileExistsError:
+            raise Refused("group attempt already consumed") from None
+        os.close(fd)
+        super().send(editor, body)
+        time.sleep(0.6)
+        count = sum(r["text"] == body for r in self.history(editor)["items"])
+        require(count == 1, "group outcome unknown; never resend")
+        print("exact group UI readback: 1")
+
+
 def read_only(request):
     # Fixed operations only. Never pass reader input through the send dispatcher.
     require(
@@ -446,7 +561,22 @@ def main():
         ),
         "invalid body",
     )
-    desktop = Desktop(name)
+    if digest(name) == config("trusted-contact").split()[1]:
+        try:
+            grant = config("group-once").split()
+        except FileNotFoundError:
+            grant = []
+        require(
+            not grant or (len(grant) == 6 and grant[1] != digest(name)),
+            "ambiguous contact and group",
+        )
+        desktop = Desktop(name)
+    else:
+        require(action in ("check", "send"), "group history not allowed")
+        desktop = GroupDesktop(name)
+        require(not desktop.marker().exists(), "group attempt already consumed")
+        if action == "send":
+            require(digest(body) == desktop.pins[3], "message not authorized")
     editor = desktop.select()
     if action == "history":
         print(json.dumps(desktop.history(editor)))
