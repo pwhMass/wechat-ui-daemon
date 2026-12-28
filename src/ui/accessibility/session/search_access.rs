@@ -42,6 +42,16 @@ fn trial_row(after_features: &mut bool, name: &str, query: &str) -> Result<bool,
     Ok(name == query)
 }
 
+// Qt may destroy a popup node between two accessibility reads. Only a
+// complete observation with no popup permits editor verification.
+fn popup_closed<T>(snapshot: Result<Option<T>, ReadError>) -> Result<bool, ReadError> {
+    match snapshot {
+        Ok(None) => Ok(true),
+        Ok(Some(_)) | Err(ReadError::IncompleteSnapshot) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 impl SearchRegion {
     pub(super) fn requires_search(&self, target: &ConversationTarget) -> bool {
         // Equal titles do not identify the same chat across contact/group filters.
@@ -514,11 +524,10 @@ impl SearchAccess {
                 if Instant::now() >= deadline {
                     return Err(ReadError::ConversationNotOpened);
                 }
-                if tokio::time::timeout_at(deadline, Box::pin(self.find_popup()))
+                let snapshot = tokio::time::timeout_at(deadline, Box::pin(self.find_popup()))
                     .await
-                    .map_err(|_| ReadError::ConversationNotOpened)??
-                    .is_some()
-                {
+                    .map_err(|_| ReadError::ConversationNotOpened)?;
+                if !popup_closed(snapshot)? {
                     self.wake(deadline).await;
                     continue;
                 }
@@ -640,6 +649,19 @@ mod tests {
 #[cfg(test)]
 mod trial_tests {
     use super::*;
+    #[test]
+    fn popup_teardown_requires_a_complete_observation() {
+        assert_eq!(popup_closed(Ok(Some(()))), Ok(false));
+        assert_eq!(
+            popup_closed::<()>(Err(ReadError::IncompleteSnapshot)),
+            Ok(false)
+        );
+        assert_eq!(popup_closed::<()>(Ok(None)), Ok(true));
+        for error in [ReadError::AmbiguousTarget, ReadError::ConversationChanged] {
+            assert_eq!(popup_closed::<()>(Err(error)), Err(error));
+        }
+    }
+
     #[test]
     fn only_immediate_localized_feature_is_accepted() {
         let q = "文件传输助手";
