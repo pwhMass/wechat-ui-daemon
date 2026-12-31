@@ -374,7 +374,7 @@ class Desktop:
             and names.count(name) == 1
         ]
 
-    def history(self, editor, *, group_senders=False):
+    def history(self, editor, *, enrich=None):
         # The main window has a separate conversation sidebar and chat list.
         def messages():
             left, top, width, _ = self.rect(self.main)
@@ -387,8 +387,8 @@ class Desktop:
         view = messages()
         rows = self.children(view)
         items = [dict(kind="list_item", text=self.label(k)) for k in rows[-100:]]
-        if group_senders:
-            self.add_senders(editor, view, rows, items)
+        if enrich is not None:
+            enrich(editor, view, rows, items)
         require(
             self.editor() == editor
             and view == messages()
@@ -570,7 +570,12 @@ def title_match(rows, name):
 def avatar_point(bounds, row):
     left, top, width, height = bounds
     x, y, w, h = row
-    if (x, w) == (left, width) and h >= 48 and top <= y + 27 < top + height:
+    if (
+        (x, w) == (left, width)
+        and width > 50
+        and h >= 48
+        and top + 6 <= y + 27 <= top + height - 6
+    ):
         return x + 35, y + 27
     return None
 
@@ -641,49 +646,94 @@ class TitleReader(Desktop):
         self.check()
         self.foreground()
         require(list(self.children(self.app)) == [self.main], "unexpected popup")
-        xdo(
-            "mousemove",
-            str(round(x * 917 / 880)),
-            str(round(y * 667 / 640)),
-            "click",
-            "3",
+        left, top, width, height = self.rect(self.main)
+        require(
+            0 < x < 1229
+            and 0 < y < 768
+            and left < x < left + width
+            and top < y < top + height,
+            "outside desktop",
         )
-        time.sleep(0.25)
-        if list(self.children(self.app)) == [self.main]:
-            return None
-        menu = self.popup()
-        require(self.acc(menu).GetRoleName() == "popup menu", "unexpected popup")
+        menu = None
         try:
-            mx, my, _, _ = self.rect(menu)
-            if abs(mx - x) > 2 or abs(my - y) > 2:
+            xdo(
+                "mousemove",
+                str(round(x * 917 / 880)),
+                str(round(y * 667 / 640)),
+                "click",
+                "3",
+            )
+            for _ in range(12):
+                time.sleep(0.05)
+                if list(self.children(self.app)) != [self.main]:
+                    break
+            else:
+                return None
+            menu = self.popup()
+            require(
+                str(self.acc(menu).GetRoleName()) == "popup menu", "unexpected popup"
+            )
+            mx, my, _, mh = self.rect(menu)
+            if abs(mx - x) > 2 or min(abs(my - y), abs(my + mh - y)) > 2:
                 return None
             return menu_sender(
                 [
-                    (self.acc(k).GetRoleName(), self.label(k))
+                    (str(self.acc(k).GetRoleName()), self.label(k))
                     for k in self.children(menu)
                 ]
             )
         finally:
-            self.foreground()
-            require(self.popup() == menu, "menu changed")
-            xdo("key", "Escape")
-            for _ in range(12):
-                time.sleep(0.05)
-                if list(self.children(self.app)) == [self.main]:
-                    break
-            else:
-                raise Refused("menu still open")
+            if list(self.children(self.app)) != [self.main]:
+                current = self.popup()
+                require(
+                    (menu is None or current == menu)
+                    and str(self.acc(current).GetRoleName()) == "popup menu",
+                    "menu changed",
+                )
+                active = xdo("getactivewindow")
+                if active == self.window:
+                    self.foreground()
+                else:
+                    require(xdo("getwindowpid", active) == self.pid, "foreign popup")
+                    geometry = dict(
+                        line.split("=", 1)
+                        for line in xdo(
+                            "getwindowgeometry", "--shell", active
+                        ).splitlines()
+                    )
+                    require(
+                        all(
+                            abs(int(geometry[key]) - v * 25 / 24) <= 2
+                            for key, v in zip(
+                                ("X", "Y", "WIDTH", "HEIGHT"), self.rect(current)
+                            )
+                        ),
+                        "foreign popup",
+                    )
+                require(self.popup() == current, "menu changed")
+                xdo("key", "Escape")
+                for _ in range(12):
+                    time.sleep(0.05)
+                    if list(self.children(self.app)) == [self.main]:
+                        break
+                else:
+                    raise Refused("menu still open")
 
     def add_senders(self, editor, view, rows, items):
         bounds = self.rect(view)
-        visible = []
-        for k, item in zip(reversed(rows), reversed(items)):
+        deadline = time.monotonic() + 15
+        for item in items:
             item.update(sender=None, sender_source=None)
+        probes = 0
+        for k, item in zip(reversed(rows), reversed(items)):
+            remaining = signal.getitimer(signal.ITIMER_REAL)[0]
+            if probes >= 10 or time.monotonic() >= deadline or 0 < remaining < 5:
+                break
             rect = self.rect(k)
             point = avatar_point(bounds, rect)
-            if point:
-                visible.append((k, item, rect, point))
-        for k, item, rect, point in visible[:10]:
+            if not point:
+                continue
+            probes += 1
             for after in (False, True):
                 require(
                     self.editor() == editor
@@ -724,7 +774,9 @@ def read_only(request):
         if operation == "find_titles":
             return {"matches": ui.search_titles(list_only=True)}
         editor = ui.search_titles()
-        data = ui.history(editor, group_senders=ui.section == "群聊")
+        data = ui.history(
+            editor, enrich=ui.add_senders if ui.section == "群聊" else None
+        )
         return dict(data, section=ui.section)
     ui = Desktop(name)
     if operation == "status":
@@ -739,7 +791,7 @@ def main():
         raise Refused("timeout; inspect desktop and history before retrying")
 
     signal.signal(signal.SIGALRM, timeout)
-    signal.alarm(35)
+    signal.alarm(24 if sys.argv[1:] == ["--reader"] else 35)
     request = json.loads(sys.stdin.buffer.read(65536))
     if sys.argv[1:] == ["--reader"]:
         print(json.dumps(read_only(request)))

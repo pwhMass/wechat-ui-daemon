@@ -76,18 +76,75 @@ class TrustedTests(unittest.TestCase):
     def test_avatar_menu_read_only(self, xdo, sleep):
         ui = Mock()
         ui.popup.return_value = "menu"
-        ui.children.side_effect = [[ui.main], [ui.main, "menu"], [1, 2], [ui.main]]
-        ui.rect.return_value = (100, 200, 160, 78)
+        ui.children.side_effect = [
+            [ui.main],
+            [ui.main],
+            [ui.main, "menu"],
+            [1, 2],
+            [ui.main, "menu"],
+            [ui.main],
+        ]
+        xdo.return_value = ui.window
+        ui.rect.side_effect = [(0, 0, 880, 640), (100, 122, 160, 78)]
         ui.acc.side_effect = lambda k: Mock(
             GetRoleName=Mock(return_value="popup menu" if k == "menu" else "menu item")
         )
         ui.label.side_effect = ["@  Example", "拍一拍"]
         self.assertEqual(trusted.TitleReader.avatar_sender(ui, (100, 200)), "Example")
-        self.assertEqual(len(xdo.call_args_list), 2)
+        self.assertEqual(len(xdo.call_args_list), 3)
+        self.assertEqual(xdo.call_args_list[1].args, ("getactivewindow",))
         self.assertEqual(xdo.call_args_list[0].args[-2:], ("click", "3"))
-        self.assertEqual(xdo.call_args_list[1].args, ("key", "Escape"))
+        self.assertEqual(xdo.call_args_list[2].args, ("key", "Escape"))
         ui.click.assert_not_called()
         ui.send.assert_not_called()
+
+    @patch.object(trusted.time, "sleep")
+    @patch.object(trusted, "xdo")
+    def test_no_avatar(self, xdo, sleep):
+        ui = Mock()
+        ui.children.return_value = [ui.main]
+        ui.rect.return_value = (0, 0, 880, 640)
+        self.assertIsNone(trusted.TitleReader.avatar_sender(ui, (100, 200)))
+        self.assertEqual(xdo.call_count, 1)
+        self.assertRaises(
+            trusted.Refused, trusted.TitleReader.avatar_sender, ui, (900, 200)
+        )
+        self.assertEqual(xdo.call_count, 1)
+        for row in [
+            (0, -27, 500, 80),
+            (0, 270, 500, 80),
+            (0, 50, 500, 32),
+            (0, 40, 499, 80),
+        ]:
+            self.assertIsNone(trusted.avatar_point((0, 0, 500, 300), row))
+
+    @patch.object(trusted.time, "sleep")
+    @patch.object(trusted, "xdo")
+    def test_menu_cleanup_on_interruption(self, xdo, sleep):
+        ui = Mock()
+        ui.popup.return_value = "menu"
+        ui.children.side_effect = [[ui.main], [ui.main, "menu"], [ui.main]]
+        ui.rect.return_value = (0, 0, 880, 640)
+        ui.acc.return_value.GetRoleName.return_value = "popup menu"
+        xdo.side_effect = [trusted.Refused("interrupted"), ui.window, None]
+        with self.assertRaisesRegex(trusted.Refused, "interrupted"):
+            trusted.TitleReader.avatar_sender(ui, (100, 200))
+        self.assertEqual(xdo.call_args.args, ("key", "Escape"))
+
+    def test_sender_budget(self):
+        ui = Mock()
+        ui.children.return_value = list(range(120))
+        ui.editor.return_value = "editor"
+        ui.rect.side_effect = lambda k: (
+            (0, 0, 500, 900) if k == "view" else (0, (119 - k) * 60, 500, 60)
+        )
+        ui.label.side_effect = str
+        ui.avatar_sender.return_value = "Example"
+        items = [{"text": str(i)} for i in range(20, 120)]
+        trusted.TitleReader.add_senders(ui, "editor", "view", list(range(120)), items)
+        self.assertEqual(ui.avatar_sender.call_count, 10)
+        self.assertIsNone(items[-11]["sender"])
+        self.assertEqual(items[-1]["sender"], "Example")
 
     def test_group_sender(self):
         menu = [("menu item", "@  Example"), ("menu item", "拍一拍")]

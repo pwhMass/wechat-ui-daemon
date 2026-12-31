@@ -2,6 +2,7 @@
 
 Based on upstream 3beb0fc (only README changes since v0.2.0). See README for the restricted daemon interface.
 
+- 2027-01-01 Sender lookup now stops starting probes after 15 seconds, checks viewport margins and handles delayed or upward-opening menus. Changed rows abort the snapshot.
 - 2027-01-01 The read-only desktop helper can report group display names from accessible avatar menus for up to ten visible rows. Live verification returned four names. No menu action is selected.
 - 2026-12-31 Optional account-bound reader-all enables read-only title lookup and exact chat selection. Duplicate visible matches fail closed. Live group history and title lookup succeeded. Sender permissions are unchanged.
 - Single-use group grants bind the account, exact title, sorted member labels, message and expiry. One live UI readback matched exactly once. The grant was removed. Delivery to other devices remains unverified. The final marker and same-name safeguards were tested offline.
