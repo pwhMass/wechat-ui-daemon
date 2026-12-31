@@ -41,19 +41,35 @@ class TrustedTests(unittest.TestCase):
         ui.children.return_value = ["head", "row"]
         ui.label.side_effect = {"head": "群聊", "row": "Team"}.__getitem__
         ui.rect.side_effect = lambda k: (0, 0, 100, 32 if k == "head" else 64)
-        ui.text.return_value = "Team"
+        ui.control.return_value = "search"
+        ui.text.side_effect = ["", "Team", "Team", ""]
+        ui.children.side_effect = [["head", "row"], ["head", "row"], [ui.main]]
         self.assertEqual(
             trusted.TitleReader.search_titles(ui, list_only=True),
             [{"name": "Team", "section": "群聊"}],
         )
         xdo.assert_called_once_with("key", "Escape")
         ui.click.assert_not_called()
+        ui.text.side_effect = ["", "Team", ""]
+        ui.children.side_effect = None
         trusted.TitleReader.search_titles(ui)
         ui.click.assert_called_once_with("row", True)
         ui.click.reset_mock()
+        ui.text.side_effect = ["", "Team", ""]
         ui.children.side_effect = [["head", "row"], ["head", "other"]]
         self.assertRaises(trusted.Refused, trusted.TitleReader.search_titles, ui)
         ui.click.assert_not_called()
+
+    def test_incomplete_results(self):
+        for row in [
+            ("更多联系人", 32),
+            ("联系人", 32),
+            ("team", 64),
+            ("Team\nalias", 64),
+            ("Team", 68),
+        ]:
+            with self.assertRaises(trusted.Refused):
+                trusted.title_match([("联系人", 32), ("Team", 64), row], "Team")
 
     def test_reader_grant(self):
         with patch.object(trusted, "config", side_effect=["one", "two"]):

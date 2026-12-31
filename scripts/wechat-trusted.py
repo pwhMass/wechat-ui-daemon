@@ -524,9 +524,44 @@ def title_candidates(rows):
 
 
 def title_match(rows, name):
-    matches = [(i, kind) for i, kind, title in title_candidates(rows) if title == name]
+    sections = set()
+    section = None
+    for label, height in rows:
+        if height == 32:
+            require(
+                label
+                in (
+                    "联系人",
+                    "群聊",
+                    "聊天记录",
+                    "公众号",
+                    "小程序",
+                    "搜索网络结果",
+                    "功能",
+                )
+                and label not in sections,
+                "ambiguous title",
+            )
+            section = label
+            sections.add(section)
+        elif section in ("联系人", "群聊"):
+            require(
+                height == 64
+                and not label.startswith(
+                    ("显示全部", "查看更多", "更多联系人", "更多群聊")
+                ),
+                "ambiguous title",
+            )
+        elif section is None:
+            raise Refused("title not found")
+    matches = [
+        (i, kind)
+        for i, kind, title in title_candidates(rows)
+        if title.partition("\n")[0].casefold() == name.casefold()
+    ]
     require(matches, "title not found")
     require(len(matches) == 1, "ambiguous title")
+    require(rows[matches[0][0]][0] == name, "title not found")
     return matches[0]
 
 
@@ -534,14 +569,18 @@ class TitleReader(Desktop):
     @staticmethod
     def authorization(name):
         account = config("trial-account")
-        require(config("reader-all") == account, "reader account mismatch")
+        require(
+            re.fullmatch("[a-f0-9]{64}", account) and config("reader-all") == account,
+            "reader account mismatch",
+        )
         return [account]
 
     def search_titles(self, *, list_only=False):
-        search, results = self.search_results()
-        rows = self.children(results)
-        selecting = False
+        search = self.control("text", "搜索")
+        require(not self.text(search), "search not empty")
         try:
+            search, results = self.search_results()
+            rows = self.children(results)
 
             def snapshot():
                 return [(self.label(k), self.rect(k)[3]) for k in rows]
@@ -560,15 +599,22 @@ class TitleReader(Desktop):
                     dict(name=title, section=kind)
                     for _, kind, title in title_candidates(labels)
                 ]
-            selecting = True
+            self.click(rows[index], True)
+            return self.editor()
         finally:
-            if not selecting:
+            if self.text(search) == self.name:
                 self.check()
                 self.foreground()
-                if self.popup() and self.text(search) == self.name:
-                    xdo("key", "Escape")
-        self.click(rows[index], True)
-        return self.editor()
+                self.popup()
+                xdo("key", "Escape")
+                for _ in range(15):
+                    time.sleep(0.05)
+                    if not self.text(search) and list(self.children(self.app)) == [
+                        self.main
+                    ]:
+                        break
+                else:
+                    raise Refused("search still open")
 
     def send(self, editor, body):
         raise Refused("read only")
@@ -586,7 +632,7 @@ def read_only(request):
         in ("status", "sessions", "messages", "titles", "read_title", "find_titles")
         and isinstance(name, str)
         and name.isprintable()
-        and name,
+        and name.strip(),
         "invalid reader request",
     )
     if operation in ("titles", "read_title", "find_titles"):
