@@ -71,6 +71,53 @@ class TrustedTests(unittest.TestCase):
             with self.assertRaises(trusted.Refused):
                 trusted.title_match([("联系人", 32), ("Team", 64), row], "Team")
 
+    @patch.object(trusted.time, "sleep")
+    @patch.object(trusted, "xdo")
+    def test_avatar_menu_read_only(self, xdo, sleep):
+        ui = Mock()
+        ui.popup.return_value = "menu"
+        ui.children.side_effect = [[ui.main], [ui.main, "menu"], [1, 2], [ui.main]]
+        ui.rect.return_value = (100, 200, 160, 78)
+        ui.acc.side_effect = lambda k: Mock(
+            GetRoleName=Mock(return_value="popup menu" if k == "menu" else "menu item")
+        )
+        ui.label.side_effect = ["@  Example", "拍一拍"]
+        self.assertEqual(trusted.TitleReader.avatar_sender(ui, (100, 200)), "Example")
+        self.assertEqual(len(xdo.call_args_list), 2)
+        self.assertEqual(xdo.call_args_list[0].args[-2:], ("click", "3"))
+        self.assertEqual(xdo.call_args_list[1].args, ("key", "Escape"))
+        ui.click.assert_not_called()
+        ui.send.assert_not_called()
+
+    def test_group_sender(self):
+        menu = [("menu item", "@  Example"), ("menu item", "拍一拍")]
+        self.assertEqual(trusted.menu_sender(menu), "Example")
+        for bad in (
+            menu[::-1],
+            menu[:1],
+            menu + menu,
+            [("label", "@  Example"), menu[1]],
+        ):
+            self.assertIsNone(trusted.menu_sender(bad))
+        ui = Mock()
+        ui.children.return_value = [1, 2]
+        ui.rect.side_effect = {
+            "view": (0, 20, 500, 300),
+            1: (0, -60, 500, 80),
+            2: (0, 20, 500, 80),
+        }.__getitem__
+        ui.editor.return_value = "editor"
+        ui.label.return_value = "hello"
+        ui.avatar_sender.return_value = "Example"
+        items = [{"text": "old"}, {"text": "hello"}]
+        trusted.TitleReader.add_senders(ui, "editor", "view", [1, 2], items)
+        self.assertIsNone(items[0]["sender"])
+        self.assertEqual(items[1]["sender"], "Example")
+        ui.avatar_sender.assert_called_once_with((35, 47))
+        ui.label.side_effect = ["hello", "new"]
+        with self.assertRaises(trusted.Refused):
+            trusted.TitleReader.add_senders(ui, "editor", "view", [1, 2], items)
+
     def test_reader_grant(self):
         with patch.object(trusted, "config", side_effect=["one", "two"]):
             self.assertRaises(

@@ -11,7 +11,7 @@
 
 ### 统一读取入口
 
-WSL 里的 `chat-reader wechat --linux` 提供 `status`、`sessions`、`messages` 和 `search`。未指定来源的 chat-reader 默认查询 Windows 数据库。Linux 后端固定调用本机 daemon 读取接口和 `wechat-desktop --reader`，不会反向调用本仓的 history 命令。侧栏结果只是候选标题，单聊正文读取需另行核验资料页。读取可能改变未读状态。
+WSL 里的 `chat-reader wechat --linux` 提供 `status`、`sessions`、`messages` 和 `search`。未指定来源的 chat-reader 默认查询 Windows 数据库。Linux 后端固定调用本机 daemon 读取接口和 `wechat-desktop --reader`，不会反向调用本仓的 history 命令。侧栏结果只是候选标题，单聊正文读取需另行核验资料页。读取可能改变未读状态。按标题读取群聊时，独立桌面助手通过无障碍接口读取可见头像菜单的显示名，随后按 Esc 关闭。不会选择菜单项，不做 OCR。该功能仅用于 chat-reader 的 Linux 群聊，未改变下文 HTTP 接口的返回值。
 
 ```bash
 chat-reader wechat --linux status

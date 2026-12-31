@@ -374,7 +374,7 @@ class Desktop:
             and names.count(name) == 1
         ]
 
-    def history(self, editor):
+    def history(self, editor, *, group_senders=False):
         # The main window has a separate conversation sidebar and chat list.
         def messages():
             left, top, width, _ = self.rect(self.main)
@@ -387,6 +387,8 @@ class Desktop:
         view = messages()
         rows = self.children(view)
         items = [dict(kind="list_item", text=self.label(k)) for k in rows[-100:]]
+        if group_senders:
+            self.add_senders(editor, view, rows, items)
         require(
             self.editor() == editor
             and view == messages()
@@ -565,6 +567,23 @@ def title_match(rows, name):
     return matches[0]
 
 
+def avatar_point(bounds, row):
+    left, top, width, height = bounds
+    x, y, w, h = row
+    if (x, w) == (left, width) and h >= 48 and top <= y + 27 < top + height:
+        return x + 35, y + 27
+    return None
+
+
+def menu_sender(entries):
+    if len(entries) != 2 or entries[1] != ("menu item", "拍一拍"):
+        return None
+    role, label = entries[0]
+    if role == "menu item" and label.startswith("@  "):
+        return label[3:].strip() or None
+    return None
+
+
 class TitleReader(Desktop):
     @staticmethod
     def authorization(name):
@@ -616,6 +635,69 @@ class TitleReader(Desktop):
                 else:
                     raise Refused("search still open")
 
+    def avatar_sender(self, point):
+        # Read the native menu label. Never activate a menu action.
+        x, y = point
+        self.check()
+        self.foreground()
+        require(list(self.children(self.app)) == [self.main], "unexpected popup")
+        xdo(
+            "mousemove",
+            str(round(x * 917 / 880)),
+            str(round(y * 667 / 640)),
+            "click",
+            "3",
+        )
+        time.sleep(0.25)
+        if list(self.children(self.app)) == [self.main]:
+            return None
+        menu = self.popup()
+        require(self.acc(menu).GetRoleName() == "popup menu", "unexpected popup")
+        try:
+            mx, my, _, _ = self.rect(menu)
+            if abs(mx - x) > 2 or abs(my - y) > 2:
+                return None
+            return menu_sender(
+                [
+                    (self.acc(k).GetRoleName(), self.label(k))
+                    for k in self.children(menu)
+                ]
+            )
+        finally:
+            self.foreground()
+            require(self.popup() == menu, "menu changed")
+            xdo("key", "Escape")
+            for _ in range(12):
+                time.sleep(0.05)
+                if list(self.children(self.app)) == [self.main]:
+                    break
+            else:
+                raise Refused("menu still open")
+
+    def add_senders(self, editor, view, rows, items):
+        bounds = self.rect(view)
+        visible = []
+        for k, item in zip(reversed(rows), reversed(items)):
+            item.update(sender=None, sender_source=None)
+            rect = self.rect(k)
+            point = avatar_point(bounds, rect)
+            if point:
+                visible.append((k, item, rect, point))
+        for k, item, rect, point in visible[:10]:
+            for after in (False, True):
+                require(
+                    self.editor() == editor
+                    and self.rect(view) == bounds
+                    and self.children(view) == rows
+                    and self.rect(k) == rect
+                    and self.label(k) == item["text"],
+                    "message moved",
+                )
+                if not after:
+                    sender = self.avatar_sender(point)
+            if sender:
+                item.update(sender=sender, sender_source="wechat_group_avatar_menu")
+
     def send(self, editor, body):
         raise Refused("read only")
 
@@ -641,7 +723,8 @@ def read_only(request):
             return {"names": ui.sessions(all_titles=True)}
         if operation == "find_titles":
             return {"matches": ui.search_titles(list_only=True)}
-        data = ui.history(ui.search_titles())
+        editor = ui.search_titles()
+        data = ui.history(editor, group_senders=ui.section == "群聊")
         return dict(data, section=ui.section)
     ui = Desktop(name)
     if operation == "status":
