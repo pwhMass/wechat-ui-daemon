@@ -2,6 +2,7 @@
 
 Based on upstream 3beb0fc (only README changes since v0.2.0). See README for the restricted daemon interface.
 
+- 2026-12-31 Optional account-bound reader-all enables read-only title lookup and exact chat selection. Duplicate visible matches fail closed. Live group history and title lookup succeeded. Sender permissions are unchanged.
 - Single-use group grants bind the account, exact title, sorted member labels, message and expiry. One live UI readback matched exactly once. The grant was removed. Delivery to other devices remains unverified. The final marker and same-name safeguards were tested offline.
 - History now delegates both sources to chat-reader. The WSL reader protocol admits only status, sidebar titles and verified message reads. The live repository and chat-reader commands returned identical three-row samples. Thirteen offline Python tests passed. No live sends in this change.
 - Repository CLI supports check, stdin-only send and JSON history. Linux UI and chat-reader are separate sources. Live checks covered both sources on the assistant and pinned contact, including a date/offset query. An earlier reader error cleared on retry. Twelve offline Python tests passed.

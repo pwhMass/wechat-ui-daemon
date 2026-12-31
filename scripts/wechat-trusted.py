@@ -255,7 +255,7 @@ class Desktop:
         require(list(self.children(self.app)) == [self.main], "unexpected window")
         return self.control("text", self.name)
 
-    def open_search(self):
+    def search_results(self):
         search = self.control("text", "搜索")
         require(not self.text(search), "search not empty")
         self.foreground()
@@ -273,6 +273,10 @@ class Desktop:
         )
         time.sleep(0.6)
         results = one(self.find(self.popup(), "list"))
+        return search, results
+
+    def open_search(self):
+        search, results = self.search_results()
         rows = self.children(results)
         require(
             len(rows) >= 2
@@ -349,7 +353,7 @@ class Desktop:
         )
         return self.editor()
 
-    def sessions(self):
+    def sessions(self, *, all_titles=False):
         # Sidebar labels include message previews. Export only matching titles.
         left, top, _, _ = self.rect(self.main)
         sidebar = one(
@@ -365,7 +369,9 @@ class Desktop:
         return [
             name
             for name in names
-            if name in (self.name, "文件传输助手") and names.count(name) == 1
+            if name
+            and (all_titles or name in (self.name, "文件传输助手"))
+            and names.count(name) == 1
         ]
 
     def history(self, editor):
@@ -508,6 +514,66 @@ class GroupDesktop(Desktop):
         print("exact group UI readback: 1")
 
 
+def title_candidates(rows):
+    section = None
+    for index, (label, height) in enumerate(rows):
+        if height == 32:
+            section = label
+        elif height == 64 and section in ("联系人", "群聊") and label:
+            yield index, section, label
+
+
+def title_match(rows, name):
+    matches = [(i, kind) for i, kind, title in title_candidates(rows) if title == name]
+    require(matches, "title not found")
+    require(len(matches) == 1, "ambiguous title")
+    return matches[0]
+
+
+class TitleReader(Desktop):
+    @staticmethod
+    def authorization(name):
+        account = config("trial-account")
+        require(config("reader-all") == account, "reader account mismatch")
+        return [account]
+
+    def search_titles(self, *, list_only=False):
+        search, results = self.search_results()
+        rows = self.children(results)
+        selecting = False
+        try:
+
+            def snapshot():
+                return [(self.label(k), self.rect(k)[3]) for k in rows]
+
+            labels = snapshot()
+            if not list_only:
+                index, self.section = title_match(labels, self.name)
+            require(
+                self.text(search) == self.name
+                and labels == snapshot()
+                and self.children(results) == rows,
+                "results changed",
+            )
+            if list_only:
+                return [
+                    dict(name=title, section=kind)
+                    for _, kind, title in title_candidates(labels)
+                ]
+            selecting = True
+        finally:
+            if not selecting:
+                self.check()
+                self.foreground()
+                if self.popup() and self.text(search) == self.name:
+                    xdo("key", "Escape")
+        self.click(rows[index], True)
+        return self.editor()
+
+    def send(self, editor, body):
+        raise Refused("read only")
+
+
 def read_only(request):
     # Fixed operations only. Never pass reader input through the send dispatcher.
     require(
@@ -516,12 +582,21 @@ def read_only(request):
     )
     operation, name = request["operation"], request["contact"]
     require(
-        operation in ("status", "sessions", "messages")
+        operation
+        in ("status", "sessions", "messages", "titles", "read_title", "find_titles")
         and isinstance(name, str)
         and name.isprintable()
         and name,
         "invalid reader request",
     )
+    if operation in ("titles", "read_title", "find_titles"):
+        ui = TitleReader(name)
+        if operation == "titles":
+            return {"names": ui.sessions(all_titles=True)}
+        if operation == "find_titles":
+            return {"matches": ui.search_titles(list_only=True)}
+        data = ui.history(ui.search_titles())
+        return dict(data, section=ui.section)
     ui = Desktop(name)
     if operation == "status":
         return {"state": "verified"}

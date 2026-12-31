@@ -14,6 +14,59 @@ spec.loader.exec_module(trusted)
 
 
 class TrustedTests(unittest.TestCase):
+    def test_titles(self):
+        rows = [
+            ("联系人", 32),
+            ("Example", 64),
+            ("群聊", 32),
+            ("Team", 64),
+            ("聊天记录", 32),
+            ("Example", 64),
+        ]
+        self.assertEqual(trusted.title_match(rows, "Team"), (3, "群聊"))
+        self.assertEqual(trusted.title_match(rows, "Example"), (1, "联系人"))
+        self.assertRaises(trusted.Refused, trusted.title_match, rows, "Exam")
+        self.assertRaises(
+            trusted.Refused,
+            trusted.title_match,
+            rows[:3] + [("Example", 64)],
+            "Example",
+        )
+
+    @patch.object(trusted, "xdo")
+    def test_reader_select_and_list(self, xdo):
+        ui = Mock(name="reader")
+        ui.name = "Team"
+        ui.search_results.return_value = ("search", "results")
+        ui.children.return_value = ["head", "row"]
+        ui.label.side_effect = {"head": "群聊", "row": "Team"}.__getitem__
+        ui.rect.side_effect = lambda k: (0, 0, 100, 32 if k == "head" else 64)
+        ui.text.return_value = "Team"
+        self.assertEqual(
+            trusted.TitleReader.search_titles(ui, list_only=True),
+            [{"name": "Team", "section": "群聊"}],
+        )
+        xdo.assert_called_once_with("key", "Escape")
+        ui.click.assert_not_called()
+        trusted.TitleReader.search_titles(ui)
+        ui.click.assert_called_once_with("row", True)
+        ui.click.reset_mock()
+        ui.children.side_effect = [["head", "row"], ["head", "other"]]
+        self.assertRaises(trusted.Refused, trusted.TitleReader.search_titles, ui)
+        ui.click.assert_not_called()
+
+    def test_reader_grant(self):
+        with patch.object(trusted, "config", side_effect=["one", "two"]):
+            self.assertRaises(
+                trusted.Refused, trusted.TitleReader.authorization, "Team"
+            )
+        self.assertRaises(trusted.Refused, trusted.TitleReader.send, None, None, "x")
+        self.assertRaises(
+            trusted.Refused,
+            trusted.read_only,
+            dict(operation="read_title", contact="Team", body="x"),
+        )
+
     def test_exact_pins(self):
         sender, recipient, profile = map(
             trusted.digest, ("sender", "recipient", "profile")
